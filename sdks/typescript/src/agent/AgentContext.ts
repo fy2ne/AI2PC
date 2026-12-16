@@ -1,65 +1,33 @@
 /**
- * AgentContext — high-level action dispatch API.
- *
- * Wraps the raw `ACTION` IPC message into ergonomic, strongly-typed methods
- * that autonomous agents call to interact with the desktop.
- *
- * Obtain an instance via `client.agent()`.
- *
- * ```typescript
- * const ctx = client.agent();
- *
- * // Click a button by node ID
- * await ctx.click(nodeId);
- *
- * // Type into an input field
- * await ctx.type(nodeId, 'hello@example.com');
- *
- * // Scroll a list
- * await ctx.scroll(nodeId, -120); // scroll up
- *
- * // Press a key (Enter = VK 0x0D)
- * await ctx.key(nodeId, 0x0D);
- *
- * // Focus an element
- * await ctx.focus(nodeId);
- * ```
- *
- * All methods wait for the `ACTION_RESULT` acknowledgement from `vactd` before
- * resolving, giving agents a reliable "did it work?" signal.
+ * AgentContext — high-level action dispatch API for AI2PC/3.0.
  */
 
 import type { ITransport } from '../transport/ITransport.js';
-import type { ActionResultMessage } from '../types/ipc.js';
-import { VactTimeoutError, VactActionError } from '../errors/VactError.js';
+import type { ActionKind, ActionMessage, ActionResultMessage } from '../types/ipc.js';
+import { Ai2pcTimeoutError, Ai2pcActionError } from '../errors/Ai2pcError.js';
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AgentContext
-// ─────────────────────────────────────────────────────────────────────────────
+export interface ActionOptions {
+  /** Expected scene sequence number for atomic pre-commit verification. */
+  readonly expected_seq?: number;
+  /** Expected perceptual hash (u64) of the target node for stale-click prevention. */
+  readonly expected_dhash?: number | bigint;
+  /** Enable humanized smooth cursor glide / typing cadence. */
+  readonly humanize?: boolean;
+  /** Post-action verification window in milliseconds (triggers `ACTION_VERIFIED`). */
+  readonly verify_ms?: number;
+}
 
-type PendingAction = {
+export interface PendingAction {
   resolve: (result: ActionResultMessage) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
-};
+}
 
-/**
- * High-level agent action dispatcher.
- *
- * Each method sends an `ACTION` message and awaits the corresponding
- * `ACTION_RESULT` acknowledgement — providing end-to-end confirmation that
- * the I/O bus received and executed the action.
- */
 export class AgentContext {
   private readonly _transport: ITransport;
   private readonly _pending: Map<string, PendingAction>;
   private readonly _timeoutMs: number;
-  /**
-   * Serialization chain for dispatches. `vactd` correlates `ACTION_RESULT`
-   * by `${action}:${target_id}` with no nonce, so two identical in-flight
-   * dispatches would overwrite each other's waiter and hang one promise
-   * until timeout. Chaining guarantees at most one outstanding dispatch.
-   */
+  private readonly _nextReqId: () => number;
   private _queue: Promise<unknown> = Promise.resolve();
 
   /** @internal — instantiate via `client.agent()` */
@@ -67,100 +35,67 @@ export class AgentContext {
     transport: ITransport,
     pending: Map<string, PendingAction>,
     timeoutMs: number,
+    nextReqId: () => number,
   ) {
     this._transport = transport;
     this._pending = pending;
     this._timeoutMs = timeoutMs;
+    this._nextReqId = nextReqId;
   }
 
-  // ── Action methods ────────────────────────────────────────────────────────
-
-  /**
-   * Click a scene node.
-   *
-   * Routes through Direct Mode (`SendInput`) or Ghost Mode (`PostMessageW`)
-   * based on the target window type — determined automatically by `vactd`.
-   *
-   * @param targetId - Stable scene node ID (from `SceneNode.id` or `SceneQuery`)
-   * @throws {VactActionError} if the daemon rejects the action
-   * @throws {VactTimeoutError} if no acknowledgement arrives within the timeout
-   */
-  public async click(targetId: number): Promise<ActionResultMessage> {
-    return this._dispatch('CLICK', targetId);
+  public async click(targetId: number, options?: ActionOptions): Promise<ActionResultMessage> {
+    return this._dispatch('CLICK', targetId, {}, options);
   }
 
-  /**
-   * Type text into a scene node.
-   *
-   * Delivers characters via the hardware input queue (Direct Mode) for
-   * maximum compatibility with Electron, WebGL, and browser-based UIs.
-   *
-   * @param targetId - Stable scene node ID
-   * @param text - Text to type (Unicode supported)
-   */
-  public async type(targetId: number, text: string): Promise<ActionResultMessage> {
-    return this._dispatch('TYPE', targetId, { text });
+  public async type(
+    targetId: number,
+    text: string,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('TYPE', targetId, { text }, options);
   }
 
-  /**
-   * Scroll within a scene node.
-   *
-   * @param targetId - Stable scene node ID
-   * @param deltaY - Scroll delta in logical pixels. Negative = scroll up, positive = scroll down.
-   */
-  public async scroll(targetId: number, deltaY: number): Promise<ActionResultMessage> {
-    return this._dispatch('SCROLL', targetId, { delta_y: deltaY });
+  public async scroll(
+    targetId: number,
+    deltaY: number,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('SCROLL', targetId, { delta_y: deltaY }, options);
   }
 
-  /**
-   * Press a keyboard key targeting a scene node.
-   *
-   * @param targetId - Stable scene node ID to focus before the key press
-   * @param vk - Windows Virtual Key code (e.g. `0x0D` for Enter, `0x1B` for Escape)
-   * @see https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
-   */
-  public async key(targetId: number, vk: number): Promise<ActionResultMessage> {
-    return this._dispatch('KEY', targetId, { vk });
+  public async key(
+    targetId: number,
+    vk: number,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('KEY', targetId, { vk }, options);
   }
 
-  /**
-   * Move keyboard focus to a scene node without clicking.
-   *
-   * @param targetId - Stable scene node ID
-   */
-  public async focus(targetId: number): Promise<ActionResultMessage> {
-    return this._dispatch('FOCUS', targetId);
+  public async focus(targetId: number, options?: ActionOptions): Promise<ActionResultMessage> {
+    return this._dispatch('FOCUS', targetId, {}, options);
   }
 
-  /**
-   * Teach or update a semantic label for a scene node in the persistent memory cache.
-   *
-   * @param targetId - Stable scene node ID
-   * @param label - Human/semantic name (e.g. "Settings", "Mute Audio")
-   * @param actionResult - Optional action result tag
-   */
   public async learn(
     targetId: number,
     label: string,
     actionResult?: string,
+    options?: ActionOptions,
   ): Promise<ActionResultMessage> {
     const extra: { label: string; action_result?: string } = { label };
     if (actionResult !== undefined) {
       extra.action_result = actionResult;
     }
-    return this._dispatch('LEARN', targetId, extra);
+    return this._dispatch('LEARN', targetId, extra, options);
   }
 
-  // ── Private dispatch ──────────────────────────────────────────────────────
-
   private _dispatch(
-    action: ActionResultMessage['action'],
+    action: ActionKind,
     targetId: number,
     extra: { text?: string; delta_y?: number; vk?: number; label?: string; action_result?: string } = {},
+    options?: ActionOptions,
   ): Promise<ActionResultMessage> {
-    // Serialize: the next dispatch starts only after the previous settles
-    // (fulfilled or rejected — the chain itself never breaks).
-    const run = (): Promise<ActionResultMessage> => this._sendAndWait(action, targetId, extra);
+    const run = (): Promise<ActionResultMessage> =>
+      this._sendAndWait(action, targetId, extra, options);
     const result = this._queue.then(run, run);
     this._queue = result.then(
       () => undefined,
@@ -170,32 +105,47 @@ export class AgentContext {
   }
 
   private async _sendAndWait(
-    action: ActionResultMessage['action'],
+    action: ActionKind,
     targetId: number,
     extra: { text?: string; delta_y?: number; vk?: number; label?: string; action_result?: string } = {},
+    options?: ActionOptions,
   ): Promise<ActionResultMessage> {
-    const key = `${action}:${targetId}`;
+    const reqId = this._nextReqId();
+    const key = `req:${String(reqId)}`;
+    const fallbackKey = `${action}:${String(targetId)}`;
 
-    await this._transport.send({
+    const msg: ActionMessage = {
       type: 'ACTION',
+      req_id: reqId,
       action,
       target_id: targetId,
       ...extra,
-    });
+      ...(options?.expected_seq !== undefined ? { expected_seq: options.expected_seq } : {}),
+      ...(options?.expected_dhash !== undefined ? { expected_dhash: options.expected_dhash } : {}),
+      ...(options?.humanize !== undefined ? { humanize: options.humanize } : {}),
+      ...(options?.verify_ms !== undefined ? { verify_ms: options.verify_ms } : {}),
+    };
 
-    return new Promise<ActionResultMessage>((resolve, reject) => {
-      const timer = setTimeout(() => {
+    const waiterPromise = new Promise<ActionResultMessage>((resolve, reject) => {
+      const cleanup = (): void => {
+        clearTimeout(timer);
         this._pending.delete(key);
-        reject(new VactTimeoutError(`action:${action}`, this._timeoutMs));
+        this._pending.delete(fallbackKey);
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Ai2pcTimeoutError(`action:${action}`, this._timeoutMs));
       }, this._timeoutMs);
 
-      this._pending.set(key, {
+      const entry: PendingAction = {
         resolve: (result) => {
+          cleanup();
           if (result.ok) {
             resolve(result);
           } else {
             reject(
-              new VactActionError(
+              new Ai2pcActionError(
                 action,
                 targetId,
                 result.error ?? 'Unknown daemon error',
@@ -203,9 +153,29 @@ export class AgentContext {
             );
           }
         },
-        reject,
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
         timer,
-      });
+      };
+
+      this._pending.set(key, entry);
+      this._pending.set(fallbackKey, entry);
     });
+
+    try {
+      await this._transport.send(msg);
+    } catch (err) {
+      const entry = this._pending.get(key);
+      if (entry) {
+        clearTimeout(entry.timer);
+        this._pending.delete(key);
+        this._pending.delete(fallbackKey);
+      }
+      throw err;
+    }
+
+    return waiterPromise;
   }
 }

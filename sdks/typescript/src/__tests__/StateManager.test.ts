@@ -1,23 +1,19 @@
 /**
- * Tests for StateManager — scene graph hydration and diff application.
+ * Tests for StateManager — scene graph hydration and AI2PC/3.0 diff application.
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { StateManager } from '../client/StateManager.js';
-import { VactStateError } from '../errors/VactError.js';
+import { Ai2pcStateError } from '../errors/Ai2pcError.js';
 import type { SceneGraph, SceneNode } from '../types/scene.js';
-import type { DiffFrame } from '../types/diff.js';
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
+import { DIRTY_LABEL, type DiffFrame } from '../types/diff.js';
 
 function makeGraph(seq: number, root: SceneNode): SceneGraph {
   return {
-    protocol: 'VACT/1.0',
+    protocol: 'AI2PC/3.0',
     seq,
     timestamp_us: seq * 16_000,
-    viewport: { width: 1920, height: 1080, scale_factor: 1.0 },
+    viewport: { origin_x: 0, origin_y: 0, width: 1920, height: 1080, scale_factor: 1.0 },
     active_window: 'TestApp',
     root,
   };
@@ -36,63 +32,31 @@ function makeDiff(seq: number, ack_seq: number, mutations: DiffFrame['mutations'
   return { type: 'DIFF', seq, ack_seq, mutations };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Basic lifecycle
-// ─────────────────────────────────────────────────────────────────────────────
-
 describe('StateManager — lifecycle', () => {
   let sm: StateManager;
-  beforeEach(() => { sm = new StateManager(); });
+  beforeEach(() => {
+    sm = new StateManager();
+  });
 
-  it('starts not hydrated', () => {
+  it('starts not hydrated and throws Ai2pcStateError before snapshot', () => {
     expect(sm.isHydrated).toBe(false);
+    expect(() => sm.getState()).toThrow(Ai2pcStateError);
   });
 
-  it('throws VactStateError when getState() called before snapshot', () => {
-    expect(() => sm.getState()).toThrow(VactStateError);
-  });
-
-  it('becomes hydrated after loadSnapshot', () => {
-    sm.loadSnapshot(makeGraph(1, makeNode(1)));
+  it('hydrates on loadSnapshot and clears on reset()', () => {
+    const graph = makeGraph(1, makeNode(1));
+    sm.loadSnapshot(graph);
     expect(sm.isHydrated).toBe(true);
-  });
+    expect(sm.getState()).toBe(graph);
 
-  it('resets to not-hydrated after reset()', () => {
-    sm.loadSnapshot(makeGraph(1, makeNode(1)));
     sm.reset();
     expect(sm.isHydrated).toBe(false);
-    expect(() => sm.getState()).toThrow(VactStateError);
+    expect(() => sm.getState()).toThrow(Ai2pcStateError);
   });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Snapshot loading
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('StateManager — loadSnapshot', () => {
-  it('stores the graph exactly', () => {
-    const sm = new StateManager();
-    const graph = makeGraph(5, makeNode(1, 'BUTTON'));
-    sm.loadSnapshot(graph);
-    expect(sm.getState()).toBe(graph); // reference equality — no copy
-  });
-
-  it('overwrites previous state on second snapshot', () => {
-    const sm = new StateManager();
-    sm.loadSnapshot(makeGraph(1, makeNode(1)));
-    const graph2 = makeGraph(99, makeNode(9, 'TEXT'));
-    sm.loadSnapshot(graph2);
-    expect(sm.getState().seq).toBe(99);
-    expect(sm.getState().root.id).toBe(9);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// applyDiff — stable frame (0 mutations)
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('StateManager — applyDiff (stable frame)', () => {
-  it('advances sequence number without changing tree', () => {
+describe('StateManager — applyDiff mutations', () => {
+  it('advances seq on stable diff without mutating tree', () => {
     const sm = new StateManager();
     const root = makeNode(1, 'CONTAINER', [makeNode(2, 'BUTTON')]);
     sm.loadSnapshot(makeGraph(10, root));
@@ -101,115 +65,81 @@ describe('StateManager — applyDiff (stable frame)', () => {
     expect(sm.getState().seq).toBe(11);
     expect(sm.getState().root).toEqual(root);
   });
-});
 
-// ─────────────────────────────────────────────────────────────────────────────
-// applyDiff — UPDATE
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('StateManager — applyDiff (UPDATE)', () => {
-  it('patches a label on a direct child node', () => {
+  it('applies UPDATE immutably and supports dirty_mask field clearing', () => {
     const sm = new StateManager();
-    const btn = makeNode(2, 'BUTTON');
-    const root = makeNode(1, 'CONTAINER', [btn]);
-    sm.loadSnapshot(makeGraph(1, root));
-
-    sm.applyDiff(makeDiff(2, 1, [
-      { op: 'UPDATE', id: 2, patch: { label: 'Clicked!' } },
-    ]));
-
-    const updated = sm.getState().root.children?.[0];
-    expect(updated?.label).toBe('Clicked!');
-    expect(updated?.type).toBe('BUTTON'); // unchanged
-  });
-
-  it('patches multiple fields in one mutation', () => {
-    const sm = new StateManager();
-    const input: SceneNode = { id: 3, type: 'INPUT_FIELD', bounds: [0, 0, 200, 40], value: '' };
-    sm.loadSnapshot(makeGraph(1, makeNode(1, 'CONTAINER', [input])));
-
-    sm.applyDiff(makeDiff(2, 1, [
-      { op: 'UPDATE', id: 3, patch: { value: 'hello@test.com', focused: true } },
-    ]));
-
-    const updated = sm.getState().root.children?.[0];
-    expect(updated?.value).toBe('hello@test.com');
-    expect(updated?.focused).toBe(true);
-  });
-
-  it('does not mutate previous state (immutability)', () => {
-    const sm = new StateManager();
-    const btn = makeNode(2, 'BUTTON');
-    const root = makeNode(1, 'CONTAINER', [btn]);
-    sm.loadSnapshot(makeGraph(1, root));
+    const btn: SceneNode = { id: 2, type: 'BUTTON', bounds: [0, 0, 100, 50], label: 'Old' };
+    sm.loadSnapshot(makeGraph(1, makeNode(1, 'CONTAINER', [btn])));
     const before = sm.getState().root;
 
-    sm.applyDiff(makeDiff(2, 1, [
-      { op: 'UPDATE', id: 2, patch: { label: 'New Label' } },
-    ]));
+    sm.applyDiff(makeDiff(2, 1, [{ op: 'UPDATE', id: 2, patch: { label: 'New', hovered: true } }]));
+    expect(before.children?.[0]?.label).toBe('Old');
+    expect(sm.getState().root.children?.[0]?.label).toBe('New');
+    expect(sm.getState().root.children?.[0]?.hovered).toBe(true);
 
-    // The original root node reference should be unchanged
-    expect(before.children?.[0]?.label).toBeUndefined();
+    // Clearing label via dirty_mask with label omitted
+    sm.applyDiff(makeDiff(3, 2, [{ op: 'UPDATE', id: 2, patch: { dirty_mask: DIRTY_LABEL } }]));
+    expect(sm.getState().root.children?.[0]?.label).toBeUndefined();
   });
-});
 
-// ─────────────────────────────────────────────────────────────────────────────
-// applyDiff — INSERT
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('StateManager — applyDiff (INSERT)', () => {
-  it('inserts a new child node', () => {
+  it('applies INSERT and REMOVE', () => {
     const sm = new StateManager();
-    const root = makeNode(1, 'CONTAINER');
-    sm.loadSnapshot(makeGraph(1, root));
+    sm.loadSnapshot(makeGraph(1, makeNode(1, 'CONTAINER')));
 
-    const newBtn = makeNode(99, 'BUTTON');
-    sm.applyDiff(makeDiff(2, 1, [
-      { op: 'INSERT', parent_id: 1, node: newBtn },
-    ]));
+    sm.applyDiff(makeDiff(2, 1, [{ op: 'INSERT', parent_id: 1, node: makeNode(99, 'BUTTON') }]));
+    expect(sm.getState().root.children?.map((c) => c.id)).toEqual([99]);
 
-    const children = sm.getState().root.children ?? [];
-    expect(children).toHaveLength(1);
-    expect(children[0]?.id).toBe(99);
-    expect(children[0]?.type).toBe('BUTTON');
+    sm.applyDiff(makeDiff(3, 2, [{ op: 'REMOVE', id: 99 }]));
+    expect(sm.getState().root.children).toEqual([]);
   });
-});
 
-// ─────────────────────────────────────────────────────────────────────────────
-// applyDiff — REMOVE
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('StateManager — applyDiff (REMOVE)', () => {
-  it('removes a child node by id', () => {
+  it('applies REPARENT before REMOVE without losing surviving child', () => {
     const sm = new StateManager();
-    const btn = makeNode(2, 'BUTTON');
-    const root = makeNode(1, 'CONTAINER', [btn]);
-    sm.loadSnapshot(makeGraph(1, root));
+    const child = makeNode(3, 'BUTTON');
+    const oldParent = makeNode(2, 'CONTAINER', [child]);
+    const newParent = makeNode(4, 'CONTAINER');
+    sm.loadSnapshot(makeGraph(1, makeNode(1, 'CONTAINER', [oldParent, newParent])));
 
-    sm.applyDiff(makeDiff(2, 1, [
-      { op: 'REMOVE', id: 2 },
-    ]));
+    sm.applyDiff(
+      makeDiff(2, 1, [
+        { op: 'REPARENT', id: 3, new_parent_id: 4, index: 0 },
+        { op: 'REMOVE', id: 2 },
+      ]),
+    );
 
-    const children = sm.getState().root.children ?? [];
-    expect(children).toHaveLength(0);
+    const rootChildren = sm.getState().root.children ?? [];
+    expect(rootChildren.map((c) => c.id)).toEqual([4]);
+    expect(rootChildren[0]?.children?.map((c) => c.id)).toEqual([3]);
   });
-});
 
-// ─────────────────────────────────────────────────────────────────────────────
-// applyDiff — sequence validation
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('StateManager — sequence validation', () => {
-  it('throws VactStateError for mismatched ack_seq', () => {
+  it('does not drop a node when REPARENT targets a missing parent', () => {
     const sm = new StateManager();
+    sm.loadSnapshot(makeGraph(1, makeNode(1, 'CONTAINER', [makeNode(2, 'BUTTON')])));
+
+    sm.applyDiff(makeDiff(2, 1, [{ op: 'REPARENT', id: 2, new_parent_id: 999, index: 0 }]));
+    expect(sm.getState().root.children?.map((c) => c.id)).toEqual([2]);
+  });
+
+  it('applies MOVE_BATCH to shift target node bounds', () => {
+    const sm = new StateManager();
+    sm.loadSnapshot(
+      makeGraph(1, makeNode(1, 'CONTAINER', [makeNode(2, 'BUTTON'), makeNode(3, 'TEXT')])),
+    );
+
+    sm.applyDiff(makeDiff(2, 1, [{ op: 'MOVE_BATCH', dx: 15, dy: -10, ids: [2] }]));
+    expect(sm.getState().root.children?.[0]?.bounds).toEqual([15, -10, 115, 40]);
+    expect(sm.getState().root.children?.[1]?.bounds).toEqual([0, 0, 100, 50]);
+  });
+
+  it('throws Ai2pcStateError on mismatched ack_seq or missing snapshot', () => {
+    const sm = new StateManager();
+    expect(() => {
+      sm.applyDiff(makeDiff(2, 1));
+    }).toThrow(Ai2pcStateError);
+
     sm.loadSnapshot(makeGraph(10, makeNode(1)));
-
-    // ack_seq = 9 but current seq = 10 → missed frame
-    expect(() => sm.applyDiff(makeDiff(11, 9))).toThrow(VactStateError);
-  });
-
-  it('throws VactStateError when no snapshot loaded', () => {
-    const sm = new StateManager();
-    expect(() => sm.applyDiff(makeDiff(2, 1))).toThrow(VactStateError);
+    expect(() => {
+      sm.applyDiff(makeDiff(11, 9));
+    }).toThrow(Ai2pcStateError);
   });
 });

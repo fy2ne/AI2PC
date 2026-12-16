@@ -1,18 +1,18 @@
 {
-  "name": "vact-agent-runner",
+  "name": "ai2pc-agent-runner",
   "version": "1.0.0",
-  "description": "Standalone Multi-Model Autonomous Agent Test Runner for VACT Protocol",
-  "author": "fy2ne <hello@fy2ne.me>",
+  "description": "Standalone Autonomous Agent Test Runner for the AI2PC/3.0 Protocol (formerly VACT)",
+  "author": "fy2ne",
   "license": "Apache-2.0",
-  "homepage": "https://fy2ne.me",
+  "homepage": "https://github.com/fy2ne/AI2PC",
   "repository": {
     "type": "git",
-    "url": "https://github.com/fy2ne/VACT.git",
+    "url": "https://github.com/fy2ne/AI2PC.git",
     "directory": "apps/agent-runner"
   },
   "type": "module",
   "bin": {
-    "vact-agent": "./dist/cli.js"
+    "ai2pc-agent": "./dist/cli.js"
   },
   "scripts": {
     "build": "tsc",
@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "dotenv": "^16.4.5",
-    "vact-sdk": "file:../../sdks/typescript"
+    "ai2pc": "file:../../sdks/typescript"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

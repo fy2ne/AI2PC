@@ -1,5 +1,5 @@
 /**
- * Common Types for VACT Agent Runner
+ * Common Types for AI2PC Agent Runner
  */
 
 export interface AgentActionChoice {
@@ -9,7 +9,7 @@ export interface AgentActionChoice {
   target_id?: number;
   /** Text payload for TYPE */
   text?: string;
-  /** Search query for SEARCH (Parallel Partner API) */
+  /** Search query for SEARCH */
   query?: string;
   /** Scroll delta for SCROLL */
   delta_y?: number;
@@ -37,11 +37,6 @@ const VALID_ACTION_VERBS = [
   'WAIT',
 ] as const;
 
-/**
- * Runtime guard for provider output: cloud models return free-form JSON, so
- * a missing/garbage `action` must degrade to WAIT instead of flowing into
- * the dispatcher as an unknown verb.
- */
 export function isAgentActionChoice(value: unknown): value is AgentActionChoice {
   if (!value || typeof value !== 'object') return false;
   const action = (value as Record<string, unknown>)['action'];
@@ -57,7 +52,7 @@ export interface StepTrace {
   action: AgentActionChoice;
   durationMs: number;
   nodeInfo?: string;
-  route?: 'DIRECT' | 'GHOST';
+  route?: string;
   success: boolean;
   error?: string;
 }

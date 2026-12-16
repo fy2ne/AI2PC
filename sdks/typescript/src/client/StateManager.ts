@@ -1,14 +1,8 @@
 /**
  * StateManager — in-memory scene graph hydration engine.
  *
- * Maintains the current authoritative scene graph by:
- * 1. Loading an initial `SceneGraph` snapshot from the first frame.
- * 2. Applying incoming `DiffFrame` mutations incrementally.
- *
- * This gives agents a single `getState()` call that always returns the
- * latest complete scene graph — no manual diff-application needed.
- *
- * Thread safety: Node.js is single-threaded, so no locking is required.
+ * Maintains the authoritative scene graph by loading snapshots and applying
+ * temporal diffs (`INSERT`, `REMOVE`, `UPDATE`, `REPARENT`, `MOVE_BATCH`).
  */
 
 import type { SceneGraph, SceneNode } from '../types/scene.js';
@@ -18,105 +12,92 @@ import type {
   NodePatch,
   InsertMutation,
   UpdateMutation,
+  ReparentMutation,
 } from '../types/diff.js';
-import { VactStateError } from '../errors/VactError.js';
+import {
+  DIRTY_BOUNDS,
+  DIRTY_TYPE,
+  DIRTY_LABEL,
+  DIRTY_VALUE,
+  DIRTY_FOCUSED,
+  DIRTY_INTERACTABLE,
+  DIRTY_DISABLED,
+  DIRTY_SOURCE,
+  DIRTY_CLASS_NAME,
+  DIRTY_PHASH,
+  DIRTY_COLOR,
+  DIRTY_COLOR_HEX,
+  DIRTY_HOVERED,
+  DIRTY_PRESSED,
+  DIRTY_ANIMATING,
+  DIRTY_VELOCITY,
+  DIRTY_MOTION,
+  DIRTY_TAINT,
+} from '../types/diff.js';
+import { Ai2pcStateError } from '../errors/Ai2pcError.js';
 
-// ─────────────────────────────────────────────────────────────────────────────
-// StateManager
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Stateful scene graph maintainer.
- *
- * Feed it snapshots and diffs; query the current state at any time via
- * {@link getState}.
- */
 export class StateManager {
   private _current: SceneGraph | null = null;
 
-  /** `true` after the first snapshot has been loaded. */
   public get isHydrated(): boolean {
     return this._current !== null;
   }
 
-  /**
-   * Get the current scene graph.
-   *
-   * @throws {VactStateError} if no snapshot has been received yet.
-   */
   public getState(): SceneGraph {
     if (!this._current) {
-      throw new VactStateError(
+      throw new Ai2pcStateError(
         'Scene graph is not yet hydrated. Wait for the "snapshot" event before querying state.',
       );
     }
     return this._current;
   }
 
-  /**
-   * Load an initial full snapshot (or reset state after a desktop switch).
-   *
-   * Replaces any existing state entirely.
-   */
   public loadSnapshot(graph: SceneGraph): void {
     this._current = graph;
   }
 
-  /**
-   * Apply an incremental diff to the current scene graph.
-   *
-   * @throws {VactStateError} if called before a snapshot has been loaded.
-   * @throws {VactStateError} if sequence numbers are inconsistent
-   *   (a gap indicates a missed frame — reset and re-subscribe).
-   */
   public applyDiff(diff: DiffFrame): void {
     if (!this._current) {
-      throw new VactStateError(
+      throw new Ai2pcStateError(
         'Cannot apply diff: no snapshot loaded. The connection may have missed the initial snapshot.',
       );
     }
 
     if (diff.ack_seq !== this._current.seq) {
-      // Sequence mismatch — we missed a frame. Signal this via the error
-      // rather than silently corrupting state.
-      throw new VactStateError(
-        `Diff sequence mismatch: expected ack_seq=${this._current.seq}, ` +
-        `got ack_seq=${diff.ack_seq}. ` +
-        'A frame was dropped. The client will re-sync on the next snapshot.',
+      throw new Ai2pcStateError(
+        `Diff sequence mismatch: expected ack_seq=${String(this._current.seq)}, ` +
+          `got ack_seq=${String(diff.ack_seq)}. A frame was dropped; re-sync on the next snapshot.`,
       );
     }
 
+    const nextViewport = diff.viewport ?? this._current.viewport;
+    const nextActiveWindow = diff.active_window ?? this._current.active_window;
+
     if (diff.mutations.length === 0) {
-      // Stable frame — update the sequence number only
-      this._current = { ...this._current, seq: diff.seq };
+      this._current = {
+        ...this._current,
+        seq: diff.seq,
+        viewport: nextViewport,
+        ...(nextActiveWindow !== undefined ? { active_window: nextActiveWindow } : {}),
+      };
       return;
     }
 
-    // Apply all mutations and produce a new root
     const newRoot = applyMutationsToNode(this._current.root, diff.mutations);
     this._current = {
       ...this._current,
       seq: diff.seq,
+      viewport: nextViewport,
+      ...(nextActiveWindow !== undefined ? { active_window: nextActiveWindow } : {}),
       root: newRoot,
     };
   }
 
-  /** Reset all state (call on transport close). */
   public reset(): void {
     this._current = null;
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mutation application
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Apply a list of mutations to a scene node subtree, returning a new immutable
- * root node. Mutations are processed in order.
- *
- * Returns a new node tree — the original is not mutated.
- */
 function applyMutationsToNode(
   root: SceneNode,
   mutations: readonly Mutation[],
@@ -136,40 +117,141 @@ function applyOneMutation(root: SceneNode, mutation: Mutation): SceneNode {
       return applyRemove(root, mutation.id);
     case 'UPDATE':
       return applyUpdate(root, mutation);
+    case 'REPARENT':
+      return applyReparent(root, mutation);
+    case 'MOVE_BATCH':
+      return applyMoveBatch(root, new Set(mutation.ids), mutation.dx, mutation.dy);
   }
 }
 
 function applyInsert(node: SceneNode, mutation: InsertMutation): SceneNode {
-  if (node.id === mutation.parent_id) {
-    // Insert as a new child of this node
-    const existingChildren = node.children ?? [];
-    return {
-      ...node,
-      children: [...existingChildren, mutation.node],
-    };
+  const inserted = insertUnderParent(node, mutation.parent_id, mutation.node);
+  if (inserted.found) {
+    return inserted.node;
   }
-  // Recurse into children
-  const children = node.children;
-  if (!children || children.length === 0) return node;
+  // Fallback: attach under root if parent_id wasn't found (matches Rust apply_diff)
+  const existingChildren = node.children ?? [];
+  return { ...node, children: [...existingChildren, mutation.node] };
+}
 
-  const newChildren = children.map((child) => applyInsert(child, mutation));
-  // Short-circuit if nothing changed (avoid unnecessary object creation)
-  if (newChildren.every((c, i) => c === children[i])) return node;
-  return { ...node, children: newChildren };
+function insertUnderParent(
+  node: SceneNode,
+  parentId: number,
+  childNode: SceneNode,
+  index?: number,
+): { node: SceneNode; found: boolean } {
+  if (node.id === parentId) {
+    const existing = node.children ?? [];
+    const next = [...existing];
+    if (index === undefined) {
+      next.push(childNode);
+    } else {
+      const pos = Math.max(0, Math.min(index, next.length));
+      next.splice(pos, 0, childNode);
+    }
+    return { node: { ...node, children: next }, found: true };
+  }
+  const children = node.children;
+  if (!children || children.length === 0) {
+    return { node, found: false };
+  }
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (!child) continue;
+    const res = insertUnderParent(child, parentId, childNode, index);
+    if (res.found) {
+      const next = [...children];
+      next[i] = res.node;
+      return { node: { ...node, children: next }, found: true };
+    }
+  }
+  return { node, found: false };
 }
 
 function applyRemove(node: SceneNode, targetId: number): SceneNode {
-  const children = node.children;
-  if (!children || children.length === 0) return node;
+  return takeNode(node, targetId).root;
+}
 
-  const filtered = children.filter((c) => c.id !== targetId);
-  if (filtered.length === children.length) {
-    // Not a direct child — recurse
-    const newChildren = filtered.map((c) => applyRemove(c, targetId));
-    if (newChildren.every((c, i) => c === filtered[i])) return node;
-    return { ...node, children: newChildren };
+function takeNode(
+  node: SceneNode,
+  targetId: number,
+): { root: SceneNode; taken: SceneNode | undefined } {
+  const children = node.children;
+  if (!children || children.length === 0) {
+    return { root: node, taken: undefined };
   }
-  return { ...node, children: filtered };
+  const directIdx = children.findIndex((c) => c.id === targetId);
+  if (directIdx !== -1) {
+    const taken = children[directIdx];
+    const next = [...children.slice(0, directIdx), ...children.slice(directIdx + 1)];
+    return { root: { ...node, children: next }, taken };
+  }
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (!child) continue;
+    const res = takeNode(child, targetId);
+    if (res.taken !== undefined) {
+      const next = [...children];
+      next[i] = res.root;
+      return { root: { ...node, children: next }, taken: res.taken };
+    }
+  }
+  return { root: node, taken: undefined };
+}
+
+function containsNode(node: SceneNode, targetId: number): boolean {
+  if (node.id === targetId) return true;
+  for (const child of node.children ?? []) {
+    if (containsNode(child, targetId)) return true;
+  }
+  return false;
+}
+
+function applyReparent(root: SceneNode, mutation: ReparentMutation): SceneNode {
+  // Never drop the node if the destination parent doesn't exist or would form a cycle.
+  if (mutation.id === mutation.new_parent_id) return root;
+  if (!containsNode(root, mutation.new_parent_id)) return root;
+
+  const { root: withoutNode, taken } = takeNode(root, mutation.id);
+  if (!taken) return root;
+
+  // Reject reparenting into own descendant (cycle guard).
+  if (containsNode(taken, mutation.new_parent_id)) return root;
+
+  const inserted = insertUnderParent(withoutNode, mutation.new_parent_id, taken, mutation.index);
+  return inserted.found ? inserted.node : root;
+}
+
+function applyMoveBatch(
+  node: SceneNode,
+  ids: ReadonlySet<number>,
+  dx: number,
+  dy: number,
+): SceneNode {
+  const hit = ids.has(node.id);
+  const children = node.children;
+  const newChildren =
+    children && children.length > 0
+      ? children.map((c) => applyMoveBatch(c, ids, dx, dy))
+      : children;
+  const childChanged =
+    children !== undefined &&
+    (newChildren?.some((c, i) => c !== children[i]) ?? false);
+  if (!hit && !childChanged) return node;
+  return {
+    ...node,
+    ...(hit
+      ? {
+          bounds: [
+            node.bounds[0] + dx,
+            node.bounds[1] + dy,
+            node.bounds[2] + dx,
+            node.bounds[3] + dy,
+          ] as const,
+        }
+      : {}),
+    ...(childChanged ? { children: newChildren } : {}),
+  };
 }
 
 function applyUpdate(node: SceneNode, mutation: UpdateMutation): SceneNode {
@@ -185,19 +267,55 @@ function applyUpdate(node: SceneNode, mutation: UpdateMutation): SceneNode {
 }
 
 function mergeNodePatch(node: SceneNode, patch: NodePatch): SceneNode {
+  const m = patch.dirty_mask ?? 0;
+  const pick = <T>(
+    bit: number,
+    patchVal: T | undefined,
+    currVal: T | undefined,
+  ): T | undefined => {
+    if ((m & bit) !== 0 || patchVal !== undefined) return patchVal;
+    return currVal;
+  };
+
+  const bounds = (m & DIRTY_BOUNDS) !== 0 && patch.bounds !== undefined ? patch.bounds : (patch.bounds ?? node.bounds);
+  const type = (m & DIRTY_TYPE) !== 0 && patch.type !== undefined ? patch.type : (patch.type ?? node.type);
+  const label = pick(DIRTY_LABEL, patch.label, node.label);
+  const value = pick(DIRTY_VALUE, patch.value, node.value);
+  const focused = pick(DIRTY_FOCUSED, patch.focused, node.focused);
+  const interactable = pick(DIRTY_INTERACTABLE, patch.interactable, node.interactable);
+  const disabled = pick(DIRTY_DISABLED, patch.disabled, node.disabled);
+  const hovered = pick(DIRTY_HOVERED, patch.hovered, node.hovered);
+  const pressed = pick(DIRTY_PRESSED, patch.pressed, node.pressed);
+  const animating = pick(DIRTY_ANIMATING, patch.animating, node.animating);
+  const velocity = pick(DIRTY_VELOCITY, patch.velocity, node.velocity);
+  const motion = pick(DIRTY_MOTION, patch.motion, node.motion);
+  const source = pick(DIRTY_SOURCE, patch.source, node.source);
+  const class_name = pick(DIRTY_CLASS_NAME, patch.class_name, node.class_name);
+  const phash = pick(DIRTY_PHASH, patch.phash, node.phash);
+  const color = pick(DIRTY_COLOR, patch.color, node.color);
+  const color_hex = pick(DIRTY_COLOR_HEX, patch.color_hex, node.color_hex);
+  const taint = pick(DIRTY_TAINT, patch.taint, node.taint);
+
   return {
-    ...node,
-    ...(patch.bounds !== undefined ? { bounds: patch.bounds } : {}),
-    ...(patch.type !== undefined ? { type: patch.type } : {}),
-    ...(patch.label !== undefined ? { label: patch.label } : {}),
-    ...(patch.value !== undefined ? { value: patch.value } : {}),
-    ...(patch.focused !== undefined ? { focused: patch.focused } : {}),
-    ...(patch.interactable !== undefined ? { interactable: patch.interactable } : {}),
-    ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {}),
-    ...(patch.source !== undefined ? { source: patch.source } : {}),
-    ...(patch.class_name !== undefined ? { class_name: patch.class_name } : {}),
-    ...(patch.phash !== undefined ? { phash: patch.phash } : {}),
-    ...(patch.color !== undefined ? { color: patch.color } : {}),
-    ...(patch.color_hex !== undefined ? { color_hex: patch.color_hex } : {}),
+    id: node.id,
+    type,
+    bounds,
+    ...(label !== undefined ? { label } : {}),
+    ...(value !== undefined ? { value } : {}),
+    ...(focused !== undefined ? { focused } : {}),
+    ...(interactable !== undefined ? { interactable } : {}),
+    ...(disabled !== undefined ? { disabled } : {}),
+    ...(hovered !== undefined ? { hovered } : {}),
+    ...(pressed !== undefined ? { pressed } : {}),
+    ...(animating !== undefined ? { animating } : {}),
+    ...(velocity !== undefined ? { velocity } : {}),
+    ...(motion !== undefined ? { motion } : {}),
+    ...(taint !== undefined ? { taint } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(class_name !== undefined ? { class_name } : {}),
+    ...(phash !== undefined ? { phash } : {}),
+    ...(color !== undefined ? { color } : {}),
+    ...(color_hex !== undefined ? { color_hex } : {}),
+    ...(node.children !== undefined ? { children: node.children } : {}),
   };
 }

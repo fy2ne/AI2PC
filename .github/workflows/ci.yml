@@ -1,0 +1,163 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  privacy-guard:
+    name: Privacy & Leak Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan tracked files for private paths, tokens, and org leaks
+        shell: python
+        run: |
+          import re
+          import subprocess
+          import sys
+
+          # Build path patterns dynamically so this workflow does not self-match.
+          bs = chr(92) * 2
+          win_user = r"[A-Za-z]:" + bs + "Users" + bs
+          mac_user = r"(?<![A-Za-z0-9_.-])" + chr(47) + "Users" + chr(47) + r"[A-Za-z0-9._-]+"
+          org_leak = "weave" + "tab"
+
+          patterns = [
+              ("Windows user path", re.compile(win_user, re.IGNORECASE)),
+              ("macOS user path", re.compile(mac_user)),
+              ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+              ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("API secret token", re.compile(r"\b(?:sk-[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})\b")),
+              ("Disallowed org reference", re.compile(org_leak, re.IGNORECASE)),
+          ]
+
+          skip_ext = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2"}
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\x00")
+          hits = []
+
+          for raw_path in tracked:
+              if not raw_path:
+                  continue
+              path = raw_path.decode("utf-8", errors="replace")
+              if any(path.lower().endswith(ext) for ext in skip_ext):
+                  continue
+              try:
+                  with open(path, "rb") as fh:
+                      text = fh.read().decode("utf-8", errors="ignore")
+              except OSError:
+                  continue
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for label, regex in patterns:
+                      if regex.search(line):
+                          hits.append(f"{path}:{lineno}: matched {label}")
+
+          if hits:
+              print("Privacy & leak guard failed:", file=sys.stderr)
+              for h in hits:
+                  print(f"  - {h}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Privacy & leak guard passed across {len([p for p in tracked if p])} tracked files.")
+
+  rust-core-protocol:
+    name: Rust Core & Protocol (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (ai2pc-core, ai2pc-protocol)
+        run: cargo clippy -p ai2pc-core -p ai2pc-protocol --all-targets -- -D warnings
+
+      - name: Test (ai2pc-core, ai2pc-protocol)
+        run: cargo test -p ai2pc-core -p ai2pc-protocol
+
+  rust-windows-workspace:
+    name: Rust Full Workspace (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test (full workspace)
+        run: cargo test --workspace
+
+  sdk-typescript:
+    name: TypeScript SDK & Agent Runner (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install, build, and test sdks/typescript
+        working-directory: sdks/typescript
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Install and test apps/agent-runner
+        working-directory: apps/agent-runner
+        run: |
+          npm ci
+          npm test
+
+  sdk-python:
+    name: Python SDK (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python SDK and pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ./sdks/python pytest
+
+      - name: Run Python SDK contract tests
+        run: pytest sdks/python

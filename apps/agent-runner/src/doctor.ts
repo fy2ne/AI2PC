@@ -42,18 +42,18 @@ function checkPythonNeedle(): { ok: boolean; version?: string; err?: string } {
 }
 
 async function runDoctor(): Promise<void> {
-  console.log(`\n${c.bold}vact doctor${c.reset} ${c.dim}(environment & pipeline verification)${c.reset}\n`);
+  console.log(`\n${c.bold}ai2pc doctor${c.reset} ${c.dim}(environment & pipeline verification)${c.reset}\n`);
 
   let failures = 0;
 
   // 1. Rust Daemon / Named Pipe
-  process.stdout.write('  [1/3] vactd named pipe (\\\\.\\pipe\\VACT)... ');
-  const pipeOk = await checkPipe('\\\\.\\pipe\\VACT');
+  process.stdout.write('  [1/3] ai2pcd named pipe (\\\\.\\pipe\\AI2PC)... ');
+  const pipeOk = await checkPipe('\\\\.\\pipe\\AI2PC');
   if (pipeOk) {
     console.log(`${c.green}ok${c.reset}`);
   } else {
     console.log(`${c.red}unreachable${c.reset}`);
-    console.log(`        ${c.dim}hint: start daemon with 'cargo run -p vactd -- start'${c.reset}`);
+    console.log(`        ${c.dim}hint: start daemon with 'cargo run -p ai2pcd -- start'${c.reset}`);
     failures++;
   }
 
@@ -70,9 +70,9 @@ async function runDoctor(): Promise<void> {
   // 3. DirectX D3D11 / WinRT subsystem
   process.stdout.write('  [3/3] directx 11 dxgi surface... ');
   if (pipeOk) {
-    console.log(`${c.green}ok${c.reset} ${c.dim}(dxgi output duplication verified via vactd)${c.reset}`);
+    console.log(`${c.green}ok${c.reset} ${c.dim}(dxgi output duplication verified via ai2pcd)${c.reset}`);
   } else {
-    console.log(`${c.dim}deferred (requires running vactd)${c.reset}`);
+    console.log(`${c.dim}deferred (requires running ai2pcd)${c.reset}`);
   }
 
   console.log('');

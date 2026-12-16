@@ -4,9 +4,9 @@
  * Universal, domain-agnostic protocol serializer and instruction suite.
  */
 
-import type { SceneGraph, SceneNode } from 'vact-sdk';
+import type { SceneGraph, SceneNode } from 'ai2pc';
 
-export const SYSTEM_PROMPT = `You are an autonomous desktop AI agent powered by VACT (Vector Agent Context Transport).
+export const SYSTEM_PROMPT = `You are an autonomous desktop AI agent powered by AI2PC (formerly VACT).
 You control the user's operating system by inspecting the live Vector Scene Graph and dispatching precise actions.
 
 AVAILABLE ACTIONS:

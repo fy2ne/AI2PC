@@ -5,10 +5,10 @@
 import { describe, it, expect } from 'vitest';
 import { formatSceneForLLM, formatSceneForNeedle, buildUserPrompt } from '../prompt.js';
 import { getProvider } from '../providers/index.js';
-import type { SceneGraph } from 'vact-sdk';
+import type { SceneGraph } from 'ai2pc';
 
 const mockSceneGraph: SceneGraph = {
-  protocol: 'VACT/1.0',
+  protocol: 'AI2PC/3.0',
   seq: 1042,
   timestamp_us: 1000000,
   active_window: 'Blender 4.2',
@@ -60,7 +60,7 @@ describe('Prompt & Scene Serialization', () => {
       interactable: i < 20 ? true : undefined,
     }));
     const graph: SceneGraph = {
-      protocol: 'VACT/1.0',
+      protocol: 'AI2PC/3.0',
       seq: 7,
       timestamp_us: 1000,
       active_window: 'Discord',
@@ -83,7 +83,7 @@ describe('Prompt & Scene Serialization', () => {
 
   it('correctly formats bounds as [x1, y1, w, h] and annotates taskbar apps', () => {
     const taskbarScene: SceneGraph = {
-      protocol: 'VACT/1.0',
+      protocol: 'AI2PC/3.0',
       seq: 200,
       timestamp_us: 2000000,
       active_window: 'Desktop',

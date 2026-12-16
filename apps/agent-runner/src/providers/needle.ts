@@ -91,7 +91,6 @@ function resolvePythonBin(explicit?: string): string {
   if (process.env['NEEDLE_PYTHON']) return process.env['NEEDLE_PYTHON'];
 
   const candidates = [
-    'C:\\Users\\fy2ne\\Python311\\python.exe',
     'python.exe',
     'py',
     'python3',
@@ -148,7 +147,7 @@ export function isEvidentTargetId(query: string, id: number): boolean {
  * + scene + history follow unchanged.
  */
 export const NEEDLE_QUERY_HEADER = [
-  '[VACT mission protocol — local needle engine]',
+  '[AI2PC mission protocol — local needle engine]',
   'Read the MISSION and the live scene below. Pick at most one tool per turn.',
   '• To open an app or search on Windows: call press_key(vk=91) to press Windows Key, then type_text with the name (e.g. "chrome"), then press_key(vk=13) to press Enter.',
   '• To click an element: call click_target(target_id) with [ID: #N] from the scene, or click_by_label with its visible name.',
@@ -435,7 +434,7 @@ export class NeedleProvider implements ILLMProvider {
     const first = calls[0];
     const args = (first.arguments ?? {}) as Record<string, unknown>;
 
-    // VACT dispatches one action per step: act on the first call and record
+    // AI2PC dispatches one action per step: act on the first call and record
     // the rest in the thought trail so nothing is silently lost.
     let mappedThought = thought;
     const extras = calls.slice(1);

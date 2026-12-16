@@ -1,0 +1,13 @@
+[package]
+name        = "ai2pc-core"
+description = "Core geometry, visual state inference, perceptual hashing, and color primitives for AI2PC (formerly VACT)."
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+homepage.workspace   = true
+
+[dependencies]
+log.workspace   = true
+serde.workspace = true

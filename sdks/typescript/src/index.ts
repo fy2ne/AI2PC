@@ -1,74 +1,66 @@
 /**
- * vact-sdk — Enterprise TypeScript/Node.js SDK for the VACT Protocol
+ * ai2pc — TypeScript/Node.js SDK for the AI2PC/3.0 Protocol (formerly VACT).
  *
- * VACT (Vector Agent Context Transport) is a hardware-accelerated, real-time
- * vector scene graph streaming protocol for autonomous AI agents.
- *
- * ## Quick Start
- *
- * ```typescript
- * import { VactClient } from 'vact-sdk';
- *
- * const client = new VactClient();
- * await client.connect();
- *
- * // Event-driven: react to scene changes
- * client.on('snapshot', (graph) => {
- *   console.log('Active window:', graph.active_window);
- * });
- *
- * client.on('diff', (diff) => {
- *   console.log(`${diff.mutations.length} mutations in frame ${diff.seq}`);
- * });
- *
- * // Query the live scene graph
- * const sendButton = client.query()
- *   .ofType('BUTTON')
- *   .withLabel(/send/i)
- *   .first();
- *
- * if (sendButton) {
- *   await client.agent().click(sendButton.id);
- * }
- *
- * // Or: use async iteration (for agent loop patterns)
- * for await (const frame of client.frames()) {
- *   if (frame.type === 'DIFF') { ... }
- * }
- * ```
- *
- * @see {@link https://vact.fy2ne.me/docs/sdk/typescript}
  * @author fy2ne
- * @license MIT
+ * @license Apache-2.0
  */
 
-// ─── Client ──────────────────────────────────────────────────────────────────
-export { VactClient } from './client/VactClient.js';
-export type { ClientState, VactClientEvents, VactFrame } from './client/VactClient.js';
-export type { VactClientOptions } from './client/VactClientOptions.js';
+// Client
+export { Ai2pcClient } from './client/Ai2pcClient.js';
+export type { ClientState, Ai2pcClientEvents, Ai2pcFrame } from './client/Ai2pcClient.js';
+export type { Ai2pcClientOptions } from './client/Ai2pcClientOptions.js';
 export { StateManager } from './client/StateManager.js';
 
-// ─── Query ───────────────────────────────────────────────────────────────────
+// Query
 export { SceneQuery } from './query/SceneQuery.js';
 
-// ─── Agent ───────────────────────────────────────────────────────────────────
+// Agent
 export { AgentContext } from './agent/AgentContext.js';
+export type { ActionOptions } from './agent/AgentContext.js';
 
-// ─── Transport ───────────────────────────────────────────────────────────────
-export { NamedPipeTransport, DEFAULT_PIPE_PATH } from './transport/NamedPipeTransport.js';
+// Transport & Wire Codec
+export {
+  NamedPipeTransport,
+  DEFAULT_PIPE_PATH,
+  DEFAULT_TCP_HOST,
+  DEFAULT_TCP_PORT,
+} from './transport/NamedPipeTransport.js';
 export type {
   ITransport,
   TransportEvents,
   TransportState,
 } from './transport/ITransport.js';
 export type { NamedPipeTransportOptions } from './transport/NamedPipeTransport.js';
-export { FrameDecoder, encodeFrame } from './transport/framing.js';
+export {
+  MAX_FRAME_BYTES,
+  HEADER_SIZE,
+  FrameDecoder,
+  RawFrameDecoder,
+  encodeFrame,
+  encodeRawFrame,
+} from './transport/framing.js';
+export {
+  WIRE_MAGIC,
+  WIRE_VERSION,
+  MAX_NODES,
+  MAX_TREE_DEPTH,
+  MAX_STRING_POOL,
+  MAX_DECODED_BYTES,
+  MAX_MUTATIONS,
+  MAX_CAPABILITIES,
+  isAi2pcBinary,
+  encodeIpcBinary,
+  decodeIpcBinary,
+} from './transport/wire.js';
 
-// ─── Types ───────────────────────────────────────────────────────────────────
+// Types
 export type {
   NodeType,
   Viewport,
   Bounds,
+  IntegrityLevel,
+  ConfidentialityLevel,
+  Taint,
   SceneNode,
   SceneGraph,
 } from './types/scene.js';
@@ -79,19 +71,49 @@ export type {
   InsertMutation,
   RemoveMutation,
   UpdateMutation,
+  ReparentMutation,
+  MoveBatchMutation,
   Mutation,
   DiffFrame,
 } from './types/diff.js';
-export { isInsert, isRemove, isUpdate } from './types/diff.js';
+export {
+  DIRTY_BOUNDS,
+  DIRTY_TYPE,
+  DIRTY_LABEL,
+  DIRTY_VALUE,
+  DIRTY_FOCUSED,
+  DIRTY_INTERACTABLE,
+  DIRTY_DISABLED,
+  DIRTY_SOURCE,
+  DIRTY_CLASS_NAME,
+  DIRTY_PHASH,
+  DIRTY_COLOR,
+  DIRTY_COLOR_HEX,
+  DIRTY_HOVERED,
+  DIRTY_PRESSED,
+  DIRTY_ANIMATING,
+  DIRTY_VELOCITY,
+  DIRTY_MOTION,
+  DIRTY_TAINT,
+  isInsert,
+  isRemove,
+  isUpdate,
+  isReparent,
+  isMoveBatch,
+} from './types/diff.js';
 
 export type {
+  CapabilityMode,
+  CodecKind,
   ActionKind,
   HandshakeMessage,
   HandshakeAckMessage,
   SnapshotMessage,
   DiffMessage,
+  HeartbeatMessage,
   ActionMessage,
   ActionResultMessage,
+  ActionVerifiedMessage,
   ClientMessage,
   ServerMessage,
   IpcMessage,
@@ -100,17 +122,19 @@ export {
   isHandshakeAck,
   isSnapshot,
   isDiff,
+  isHeartbeat,
   isActionResult,
+  isActionVerified,
   PROTOCOL_VERSION,
   DEFAULT_CAPABILITIES,
 } from './types/ipc.js';
 
-// ─── Errors ───────────────────────────────────────────────────────────────────
+// Errors
 export {
-  VactError,
-  VactConnectionError,
-  VactProtocolError,
-  VactTimeoutError,
-  VactActionError,
-  VactStateError,
-} from './errors/VactError.js';
+  Ai2pcError,
+  Ai2pcConnectionError,
+  Ai2pcProtocolError,
+  Ai2pcTimeoutError,
+  Ai2pcActionError,
+  Ai2pcStateError,
+} from './errors/Ai2pcError.js';

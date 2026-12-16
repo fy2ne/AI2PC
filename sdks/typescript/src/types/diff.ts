@@ -1,148 +1,116 @@
 /**
- * VACT/1.0 Temporal Delta Diff Types
+ * AI2PC/3.0 Temporal Delta Diff Types
  *
- * Mirrors the Rust `vact-protocol::diff` module. These types represent the
- * minimal mutation stream emitted between consecutive scene graph frames —
- * the core mechanism that keeps VACT bandwidth under 2 KB/s.
- *
- * @see {@link https://vact.fy2ne.me/spec/diff-protocol}
+ * Mirrors the Rust `ai2pc-protocol::diff` module.
  */
 
-import type { NodeType, SceneNode, Bounds } from './scene.js';
+import type { NodeType, SceneNode, Bounds, Taint, Viewport } from './scene.js';
 
-// ─────────────────────────────────────────────────────────────────────────────
-// NodePatch
-// ─────────────────────────────────────────────────────────────────────────────
+export const DIRTY_BOUNDS = 1 << 0;
+export const DIRTY_TYPE = 1 << 1;
+export const DIRTY_LABEL = 1 << 2;
+export const DIRTY_VALUE = 1 << 3;
+export const DIRTY_FOCUSED = 1 << 4;
+export const DIRTY_INTERACTABLE = 1 << 5;
+export const DIRTY_DISABLED = 1 << 6;
+export const DIRTY_SOURCE = 1 << 7;
+export const DIRTY_CLASS_NAME = 1 << 8;
+export const DIRTY_PHASH = 1 << 9;
+export const DIRTY_COLOR = 1 << 10;
+export const DIRTY_COLOR_HEX = 1 << 11;
+export const DIRTY_HOVERED = 1 << 12;
+export const DIRTY_PRESSED = 1 << 13;
+export const DIRTY_ANIMATING = 1 << 14;
+export const DIRTY_VELOCITY = 1 << 15;
+export const DIRTY_MOTION = 1 << 16;
+export const DIRTY_TAINT = 1 << 17;
+export const VALID_DIRTY_MASK = (1 << 18) - 1;
 
-/**
- * Field-level patch applied by an `UPDATE` mutation.
- *
- * Only fields that have **changed** since the previous frame are present.
- * All absent fields are unchanged and should be preserved in local state.
- */
 export interface NodePatch {
-  /** New bounding rect `[x1, y1, x2, y2]`, if changed. */
+  readonly dirty_mask?: number;
   readonly bounds?: Bounds;
-  /** New semantic type, if changed. */
   readonly type?: NodeType;
-  /** New label text, if changed. */
   readonly label?: string;
-  /** New input value, if changed. */
   readonly value?: string;
-  /** New focus state, if changed. */
   readonly focused?: boolean;
-  /** New interactable flag, if changed. */
   readonly interactable?: boolean;
-  /** New disabled flag, if changed. */
   readonly disabled?: boolean;
-  /** New source provenance, if changed. */
+  readonly hovered?: boolean;
+  readonly pressed?: boolean;
+  readonly animating?: boolean;
+  readonly velocity?: readonly [number, number];
+  readonly motion?: number;
   readonly source?: string;
-  /** New window/control class name, if changed. */
   readonly class_name?: string;
-  /** New perceptual hash, if changed. */
   readonly phash?: string;
-  /** New semantic photometric color name, if changed. */
   readonly color?: string;
-  /** New primary hex code, if changed. */
   readonly color_hex?: string;
+  readonly taint?: Taint;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mutation (discriminated union)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * A new node was inserted into the scene graph.
- *
- * The `node` includes the complete subtree rooted at this insertion point.
- */
 export interface InsertMutation {
   readonly op: 'INSERT';
-  /** Stable ID of the parent node. `0` = virtual root. */
   readonly parent_id: number;
-  /** The new node and its full subtree. */
   readonly node: SceneNode;
 }
 
-/**
- * An existing node (and all its descendants) was removed from the scene graph.
- */
 export interface RemoveMutation {
   readonly op: 'REMOVE';
-  /** Stable ID of the removed node. */
   readonly id: number;
 }
 
-/**
- * An existing node's properties changed.
- *
- * Only changed fields are present in `patch`; all others remain unchanged.
- * Child insertions/removals are reported as separate `INSERT`/`REMOVE` mutations.
- */
 export interface UpdateMutation {
   readonly op: 'UPDATE';
-  /** Stable ID of the modified node. */
   readonly id: number;
-  /** Field-level patch containing only changed fields. */
   readonly patch: NodePatch;
 }
 
-/** Discriminated union of all possible scene graph mutations. */
-export type Mutation = InsertMutation | RemoveMutation | UpdateMutation;
+export interface ReparentMutation {
+  readonly op: 'REPARENT';
+  readonly id: number;
+  readonly new_parent_id: number;
+  readonly index: number;
+}
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DiffFrame
-// ─────────────────────────────────────────────────────────────────────────────
+export interface MoveBatchMutation {
+  readonly op: 'MOVE_BATCH';
+  readonly dx: number;
+  readonly dy: number;
+  readonly ids: readonly number[];
+}
 
-/**
- * A temporal delta frame — the minimal set of mutations between two consecutive
- * scene graph snapshots.
- *
- * Payloads are consistently `< 2 KB` during typical UI interaction, reducing
- * agent perceptual context consumption by **98.5%** vs. screenshot-based systems.
- *
- * @example
- * ```json
- * {
- *   "type": "DIFF",
- *   "seq": 1043,
- *   "ack_seq": 1042,
- *   "mutations": [
- *     { "op": "UPDATE", "id": 14, "patch": { "value": "Deploy complete." } },
- *     { "op": "UPDATE", "id": 18, "patch": { "disabled": false } }
- *   ]
- * }
- * ```
- */
+export type Mutation =
+  | InsertMutation
+  | RemoveMutation
+  | UpdateMutation
+  | ReparentMutation
+  | MoveBatchMutation;
+
 export interface DiffFrame {
-  /** Message discriminant. Always `"DIFF"`. */
-  readonly type: 'DIFF';
-  /** Monotonically increasing sequence number for this diff. */
+  readonly type?: 'DIFF';
   readonly seq: number;
-  /** Sequence number of the previous snapshot this diff was computed against. */
   readonly ack_seq: number;
-  /**
-   * Ordered list of scene mutations. May be empty if the scene did not change
-   * between frames (stable frame).
-   */
+  readonly viewport?: Viewport;
+  readonly active_window?: string;
   readonly mutations: readonly Mutation[];
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Type guards
-// ─────────────────────────────────────────────────────────────────────────────
-
-/** Type guard — narrows a `Mutation` to `InsertMutation`. */
 export function isInsert(m: Mutation): m is InsertMutation {
   return m.op === 'INSERT';
 }
 
-/** Type guard — narrows a `Mutation` to `RemoveMutation`. */
 export function isRemove(m: Mutation): m is RemoveMutation {
   return m.op === 'REMOVE';
 }
 
-/** Type guard — narrows a `Mutation` to `UpdateMutation`. */
 export function isUpdate(m: Mutation): m is UpdateMutation {
   return m.op === 'UPDATE';
+}
+
+export function isReparent(m: Mutation): m is ReparentMutation {
+  return m.op === 'REPARENT';
+}
+
+export function isMoveBatch(m: Mutation): m is MoveBatchMutation {
+  return m.op === 'MOVE_BATCH';
 }

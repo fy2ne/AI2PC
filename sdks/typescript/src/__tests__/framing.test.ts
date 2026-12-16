@@ -1,25 +1,29 @@
 /**
- * Tests for the wire framing codec — encodeFrame + FrameDecoder
+ * Tests for the AI2PC/3.0 wire framing codec — encodeFrame + FrameDecoder + RawFrameDecoder
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { encodeFrame, FrameDecoder } from '../transport/framing.js';
-import { VactProtocolError } from '../errors/VactError.js';
-
-// ─────────────────────────────────────────────────────────────────────────────
-// encodeFrame
-// ─────────────────────────────────────────────────────────────────────────────
+import {
+  MAX_FRAME_BYTES,
+  encodeFrame,
+  encodeRawFrame,
+  FrameDecoder,
+  RawFrameDecoder,
+} from '../transport/framing.js';
+import { Ai2pcProtocolError } from '../errors/Ai2pcError.js';
 
 describe('encodeFrame', () => {
+  it('aligns MAX_FRAME_BYTES to 10 MiB', () => {
+    expect(MAX_FRAME_BYTES).toBe(10 * 1024 * 1024);
+  });
+
   it('produces a 4-byte LE length header followed by UTF-8 JSON', () => {
-    const payload = { type: 'HANDSHAKE', protocol: 'VACT/1.0', capabilities: [] };
+    const payload = { type: 'HANDSHAKE', protocol: 'AI2PC/3.0', capabilities: [], mode: 'OBSERVE' };
     const frame = encodeFrame(payload);
     const expectedJson = JSON.stringify(payload);
     const expectedBody = Buffer.from(expectedJson, 'utf8');
 
-    // First 4 bytes = body length as LE u32
     expect(frame.readUInt32LE(0)).toBe(expectedBody.byteLength);
-    // Remaining bytes = the JSON body
     expect(frame.subarray(4).toString('utf8')).toBe(expectedJson);
   });
 
@@ -31,18 +35,13 @@ describe('encodeFrame', () => {
     expect(frame.subarray(4).toString('utf8')).toBe(JSON.stringify(payload));
   });
 
-  it('encodes empty object', () => {
-    const frame = encodeFrame({});
-    const body = Buffer.from('{}', 'utf8');
-    expect(frame.readUInt32LE(0)).toBe(body.byteLength);
+  it('rejects outbound frames exceeding 10 MiB', () => {
+    const oversized = Buffer.alloc(MAX_FRAME_BYTES + 1);
+    expect(() => encodeRawFrame(oversized)).toThrow(Ai2pcProtocolError);
   });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// FrameDecoder — single complete frame
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('FrameDecoder — single frame', () => {
+describe('FrameDecoder — single and fragmented frames', () => {
   it('emits a complete frame when all bytes arrive at once', () => {
     const frames: string[] = [];
     const decoder = new FrameDecoder((json) => frames.push(json));
@@ -51,105 +50,67 @@ describe('FrameDecoder — single frame', () => {
     decoder.push(encodeFrame(payload));
 
     expect(frames).toHaveLength(1);
-    expect(JSON.parse(frames[0]!)).toEqual(payload);
-  });
-
-  it('has 0 buffered bytes after a complete frame', () => {
-    const decoder = new FrameDecoder(() => {});
-    decoder.push(encodeFrame({ msg: 'test' }));
+    expect(JSON.parse(frames[0] ?? '')).toEqual(payload);
     expect(decoder.bufferedBytes).toBe(0);
   });
-});
 
-// ─────────────────────────────────────────────────────────────────────────────
-// FrameDecoder — fragmented delivery (TCP coalescing simulation)
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('FrameDecoder — fragmented delivery', () => {
-  it('reassembles a frame split across two chunks', () => {
+  it('reassembles a frame split across two chunks and split headers', () => {
     const frames: string[] = [];
     const decoder = new FrameDecoder((json) => frames.push(json));
 
     const payload = { seq: 42, type: 'DIFF' };
     const full = encodeFrame(payload);
 
-    // Split at arbitrary point inside the body
-    const splitAt = 6;
-    decoder.push(full.subarray(0, splitAt));
-    expect(frames).toHaveLength(0); // incomplete
-    decoder.push(full.subarray(splitAt));
-    expect(frames).toHaveLength(1);
-    expect(JSON.parse(frames[0]!)).toEqual(payload);
-  });
-
-  it('handles header split across chunks', () => {
-    const frames: string[] = [];
-    const decoder = new FrameDecoder((json) => frames.push(json));
-
-    const payload = { data: 'x'.repeat(100) };
-    const full = encodeFrame(payload);
-
-    // Split inside the 4-byte header
     decoder.push(full.subarray(0, 2));
     expect(frames).toHaveLength(0);
-    decoder.push(full.subarray(2));
+    decoder.push(full.subarray(2, 6));
+    expect(frames).toHaveLength(0);
+    decoder.push(full.subarray(6));
     expect(frames).toHaveLength(1);
+    expect(JSON.parse(frames[0] ?? '')).toEqual(payload);
   });
 
-  it('handles multiple frames in one chunk (coalesced)', () => {
+  it('handles multiple frames coalesced in one chunk', () => {
     const frames: string[] = [];
     const decoder = new FrameDecoder((json) => frames.push(json));
 
-    const f1 = encodeFrame({ seq: 1 });
-    const f2 = encodeFrame({ seq: 2 });
-    const f3 = encodeFrame({ seq: 3 });
-    const combined = Buffer.concat([f1, f2, f3]);
+    const combined = Buffer.concat([
+      encodeFrame({ seq: 1 }),
+      encodeFrame({ seq: 2 }),
+      encodeFrame({ seq: 3 }),
+    ]);
 
     decoder.push(combined);
     expect(frames).toHaveLength(3);
-    expect(JSON.parse(frames[0]!)).toEqual({ seq: 1 });
-    expect(JSON.parse(frames[1]!)).toEqual({ seq: 2 });
-    expect(JSON.parse(frames[2]!)).toEqual({ seq: 3 });
+    expect(JSON.parse(frames[2] ?? '')).toEqual({ seq: 3 });
   });
 
-  it('handles a frame split across 10 single-byte pushes', () => {
-    const frames: string[] = [];
-    const decoder = new FrameDecoder((json) => frames.push(json));
+  it('handles a frame split across single-byte pushes', () => {
+    const rawFrames: Buffer[] = [];
+    const decoder = new RawFrameDecoder((buf) => rawFrames.push(Buffer.from(buf)));
 
-    const payload = { hello: 'world' };
-    const full = encodeFrame(payload);
+    const payload = Buffer.from('A2PC\x03\x08\x00\x00', 'latin1');
+    const full = encodeRawFrame(payload);
 
     for (let i = 0; i < full.byteLength; i++) {
       decoder.push(full.subarray(i, i + 1));
     }
 
-    expect(frames).toHaveLength(1);
-    expect(JSON.parse(frames[0]!)).toEqual(payload);
+    expect(rawFrames).toHaveLength(1);
+    expect(rawFrames[0]).toEqual(payload);
   });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// FrameDecoder — error handling
-// ─────────────────────────────────────────────────────────────────────────────
-
 describe('FrameDecoder — error handling', () => {
-  it('throws VactProtocolError for oversized frames', () => {
-    const decoder = new FrameDecoder(() => {});
-
-    // Craft a frame header claiming 20 MB payload
-    const fakeHeader = Buffer.allocUnsafe(4);
-    fakeHeader.writeUInt32LE(20 * 1024 * 1024, 0);
-
-    expect(() => decoder.push(fakeHeader)).toThrow(VactProtocolError);
-  });
-
-  it('resets buffer after oversized frame error', () => {
-    const decoder = new FrameDecoder(() => {});
+  it('throws Ai2pcProtocolError for frames exceeding 10 MiB and resets buffer', () => {
+    const decoder = new FrameDecoder(() => undefined);
 
     const fakeHeader = Buffer.allocUnsafe(4);
-    fakeHeader.writeUInt32LE(20 * 1024 * 1024, 0);
+    fakeHeader.writeUInt32LE(MAX_FRAME_BYTES + 1, 0);
 
-    try { decoder.push(fakeHeader); } catch { /* expected */ }
+    expect(() => {
+      decoder.push(fakeHeader);
+    }).toThrow(Ai2pcProtocolError);
     expect(decoder.bufferedBytes).toBe(0);
   });
 

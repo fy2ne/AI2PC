@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * CineDirector OS / VACT Autonomous Agent CLI
+ * CineDirector OS / AI2PC Autonomous Agent CLI
  * Powered by the offline Needle Local engine (needle3) — zero quota, zero tokens.
  */
 
@@ -14,6 +14,7 @@ dotenv.config();
 
 import { getProvider } from './providers/index.js';
 import { AgentRunner } from './agent.js';
+import type { CapabilityMode } from 'ai2pc';
 import type { StepTrace } from './types.js';
 
 function saveToEnvFile(entries: Record<string, string>): void {
@@ -80,7 +81,7 @@ ${c.brightCyan}${c.bold} ██████╗██╗███╗   ██╗�
 ██║     ██║██║╚██╗██║██╔══╝  ██║  ██║██║██╔══██╗██╔══╝  ██║        ██║   ██║   ██║██╔══██╗
 ╚██████╗██║██║ ╚████║███████╗██████╔╝██║██║  ██║███████╗╚██████╗   ██║   ╚██████╔╝██║  ██║
  ╚═════╝╚═╝╚═╝  ╚═══╝╚══════╝╚═════╝ ╚═╝╚═╝  ╚═╝╚══════╝ ╚═════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝${c.reset}
-  ${c.brightMagenta}${c.bold}⚡ AUTONOMOUS CINEMA DIRECTOR & POST-PRODUCTION AGENT${c.reset} ${c.dim}::${c.reset} ${c.brightGreen}${c.bold}VACT PROTOCOL v1.0${c.reset}
+  ${c.brightMagenta}${c.bold}⚡ AUTONOMOUS CINEMA DIRECTOR & POST-PRODUCTION AGENT${c.reset} ${c.dim}::${c.reset} ${c.brightGreen}${c.bold}AI2PC/3.0 PROTOCOL${c.reset}
   ${c.dim}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${c.reset}
 `);
 }
@@ -89,14 +90,16 @@ function printHelp() {
   printBanner();
   console.log(`
 ${c.bold}${c.brightYellow}USAGE:${c.reset}
-  ${c.cyan}vact-agent${c.reset}                                 ${c.dim}# Launch interactive model & mission wizard${c.reset}
-  ${c.cyan}vact-agent${c.reset} ${c.green}-f, --fast${c.reset}                      ${c.dim}# Fast-start immediately with saved config${c.reset}
-  ${c.cyan}vact-agent${c.reset} ${c.green}--mission${c.reset} "${c.white}<prompt>${c.reset}" [OPTIONS]     ${c.dim}# Direct headless command execution${c.reset}
+  ${c.cyan}ai2pc-agent${c.reset}                                ${c.dim}# Launch interactive model & mission wizard${c.reset}
+  ${c.cyan}ai2pc-agent${c.reset} ${c.green}-f, --fast${c.reset}                     ${c.dim}# Fast-start immediately with saved config${c.reset}
+  ${c.cyan}ai2pc-agent${c.reset} ${c.green}--mission${c.reset} "${c.white}<prompt>${c.reset}" [OPTIONS]    ${c.dim}# Direct headless command execution${c.reset}
 
 ${c.bold}${c.brightYellow}OPTIONS:${c.reset}
   ${c.green}-f, --fast${c.reset}                 Fast-start with saved .env credentials & preset mission
   ${c.green}-d, --debug${c.reset}                Print verbose LLM telemetry and raw JSON action payloads
   ${c.green}-m, --mission <prompt>${c.reset}     The task for the autonomous cinema/desktop agent
+  ${c.green}    --mode <mode>${c.reset}          Capability mode: OBSERVE | PLAN | ASSIST | ACT (Default: OBSERVE)
+  ${c.green}    --token <token>${c.reset}        Bearer token for Assist/Act capability modes
   ${c.green}    --max-steps <num>${c.reset}      Maximum perception-action steps (Default: 20)
   ${c.green}-h, --help${c.reset}                 Display this help menu
 `);
@@ -162,7 +165,7 @@ async function runInteractiveWizard(): Promise<{
 }
 
 process.on('SIGINT', () => {
-  console.log(`\n\n${c.brightYellow}⚠️ [VACT AGENT STOPPED] Session terminated gracefully by user (Ctrl+C).${c.reset}\n`);
+  console.log(`\n\n${c.brightYellow}⚠️ [AI2PC AGENT STOPPED] Session terminated gracefully by user (Ctrl+C).${c.reset}\n`);
   process.exit(0);
 });
 
@@ -187,6 +190,9 @@ async function main() {
   }
 
   let mission = getArg(['-m', '--mission']);
+  const modeRaw = (getArg(['--mode']) ?? process.env['AI2PC_MODE'] ?? 'OBSERVE').toUpperCase();
+  const modeArg = (['OBSERVE', 'PLAN', 'ASSIST', 'ACT'].includes(modeRaw) ? modeRaw : 'OBSERVE') as CapabilityMode;
+  const tokenArg = getArg(['--token']) ?? process.env['AI2PC_TOKEN'];
 
   // A NaN/zero/negative step budget would silently run zero steps and then
   // print "MISSION COMPLETE" — reject it loudly instead.
@@ -223,8 +229,9 @@ async function main() {
   console.log(`${c.brightCyan}┌─── ${c.bold}SYSTEM CORE TELEMETRY${c.reset}${c.brightCyan} ─────────────────────────────────────────────────────────────┐${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🤖 AI Engine:${c.reset}       ${c.brightWhite}${provider.name}${c.reset} ${c.dim}(${provider.model})${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🌵 Backend:${c.reset}         ${c.green}Local Needle Engine (offline, zero quota)${c.reset}`);
-  console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🛰️  Sub-Pixel Bus:${c.reset}   ${c.brightYellow}VACT 60 FPS GPU Differential Vector DAG${c.reset}`);
+  console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🛰️  Sub-Pixel Bus:${c.reset}   ${c.brightYellow}AI2PC/3.0 60 FPS GPU Differential Vector DAG${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🛡️  Vision Overhead:${c.reset} ${c.brightGreen}$0.00 (Zero raster frame tokens — 100% Vector I/O)${c.reset}`);
+  console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🔐 Capability Mode:${c.reset}  ${c.cyan}${modeArg}${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🎯 Max Steps:${c.reset}       ${c.cyan}${maxSteps} steps${c.reset}`);
   console.log(`${c.brightCyan}└─────────────────────────────────────────────────────────────────────────────────────────┘${c.reset}`);
 
@@ -233,12 +240,14 @@ async function main() {
   console.log(`${c.brightMagenta}║${c.reset}  ${c.bold}${c.brightWhite}"${mission}"${c.reset}`);
   console.log(`${c.brightMagenta}╚═════════════════════════════════════════════════════════════════════════════════════════╝${c.reset}\n`);
 
-  console.log(`${c.brightGreen}${c.bold}🚀 [STARTING AGENT]${c.reset} Connecting to VACT Direct3D11 Vector Engine...\n`);
+  console.log(`${c.brightGreen}${c.bold}🚀 [STARTING AGENT]${c.reset} Connecting to AI2PC Direct3D11 Vector Engine...\n`);
 
   const runner = new AgentRunner({
     provider,
     mission,
     maxSteps,
+    mode: modeArg,
+    token: tokenArg,
     onStep: (trace: StepTrace) => {
       const stepPad = String(trace.step).padStart(2, '0');
       const maxPad = String(maxSteps).padStart(2, '0');
@@ -315,7 +324,7 @@ async function main() {
 
   // Graceful termination handler
   process.on('SIGINT', () => {
-    console.log(`\n\n${c.yellow}${c.bold}⚠️ [VACT AGENT STOPPED] Session terminated by user (Ctrl+C).${c.reset}`);
+    console.log(`\n\n${c.yellow}${c.bold}⚠️ [AI2PC AGENT STOPPED] Session terminated by user (Ctrl+C).${c.reset}`);
     console.log(`${c.brightCyan}📁 [TELEMETRY PRESERVED] Complete per-step reasoning & token logs saved in: apps/agent-runner/logs/${c.reset}\n`);
     process.exit(0);
   });

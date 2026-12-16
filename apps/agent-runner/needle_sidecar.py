@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-VACT Needle sidecar.
+AI2PC Needle sidecar.
 
 Tiny single-threaded HTTP server that exposes ONE warm needle.Needle
 instance (fixed 5-tool surface) to the TypeScript agent runner on
@@ -16,7 +16,7 @@ Protocol:
 Every turn returns the raw needle envelope: function_calls, reasoning,
 confidence, suppressed_calls, and (after strict grounding) any argument
 paths the model hallucinated. The runner decides, gates on confidence,
-and dispatches the action via the VACT daemon - no functions execute
+and dispatches the action via the AI2PC daemon - no functions execute
 here, so this is necessarily single-turn (complete(), never run()).
 
 The 5 tools are a closed mapping of the 9 AgentActionChoice actions:
@@ -46,7 +46,7 @@ PORT = int(os.environ.get("NEEDLE_SIDECAR_PORT", "8765"))
 
 SYSTEM = os.environ.get(
     "NEEDLE_SYSTEM",
-    "You are a desktop automation agent acting through the VACT vector scene graph. "
+    "You are a desktop automation agent acting through the AI2PC vector scene graph. "
     "Pick at most one tool per turn. A target_id is valid ONLY if it appears in the "
     "scene text exactly as [ID: #N]; any other number (frame counters, viewport sizes, "
     "pixel bounds) is not a clickable node - never emit those as target_id. "
@@ -234,7 +234,7 @@ def main():
     banner = sys.stdout.isatty()
     if banner:
         print("=" * 62)
-        print("  VACT Needle sidecar")
+        print("  AI2PC Needle sidecar")
         print(f"  listening on http://{HOST}:{PORT}")
         print(f"  tools: {', '.join(schema)}")
         print("=" * 62)

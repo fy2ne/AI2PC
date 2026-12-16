@@ -3,17 +3,18 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "vact"
-version = "0.1.0"
-description = "Vector Agent Context Transport (VACT) - Python SDK for 60 FPS Sub-Pixel AI Desktop OS Automation"
+name = "ai2pc"
+version = "1.0.0"
+description = "AI2PC/3.0 (formerly VACT) Python SDK — real-time hardware-accelerated vector scene graph streaming and OS automation"
 readme = "README.md"
 license = "Apache-2.0"
+requires-python = ">=3.10"
 authors = [
-    { name = "fy2ne", email = "hello@fy2ne.me" }
+    { name = "fy2ne" },
 ]
-keywords = ["vact", "needle", "offline-agent", "cinema", "gui-agent", "os-world", "computer-use"]
+keywords = ["ai2pc", "ai-agent", "gui-agent", "computer-use", "scene-graph", "desktop-automation"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
@@ -21,12 +22,18 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
-dependencies = [
-    # Named-pipe transport on Windows (the only platform vactd runs on).
-    "pywin32>=300; sys_platform == 'win32'",
-]
+dependencies = []
+
+[project.optional-dependencies]
+win32 = ["pywin32>=300; sys_platform == 'win32'"]
+dev = ["pytest>=7.0"]
 
 [project.urls]
-Homepage = "https://github.com/fy2ne/VACT"
-Documentation = "https://fy2ne.me"
-Repository = "https://github.com/fy2ne/VACT"
+Homepage = "https://github.com/fy2ne/AI2PC"
+Repository = "https://github.com/fy2ne/AI2PC"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ai2pc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

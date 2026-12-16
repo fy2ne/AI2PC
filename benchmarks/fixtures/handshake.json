@@ -1,0 +1,12 @@
+{
+  "type": "HANDSHAKE",
+  "protocol": "AI2PC/3.0",
+  "capabilities": [
+    "binary",
+    "deltas",
+    "verify"
+  ],
+  "mode": "ASSIST",
+  "token": "fixture-token-0001",
+  "codec": "binary"
+}

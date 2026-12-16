@@ -1,5 +1,5 @@
 /**
- * VACT Agent Comprehensive Telemetry & Mission Logger
+ * AI2PC Agent Comprehensive Telemetry & Mission Logger
  * 
  * Automatically logs every session, step, thought, token count, scene graph,
  * and execution latency into timestamped .json and .md files in the /logs directory.
@@ -100,7 +100,7 @@ export class MissionLogger {
 
     // Write initial Markdown Header
     const initialMd = [
-      `# 🎬 VACT Agent Telemetry Log`,
+      `# 🎬 AI2PC Agent Telemetry Log`,
       ``,
       `**Session Timestamp:** \`${timestampStr}\`  `,
       `**Started At:** \`${now.toLocaleString()}\`  `,
@@ -108,7 +108,7 @@ export class MissionLogger {
       `**AI Engine / Provider:** \`${provider}\`  `,
       `**Active Model:** \`${model}\`  `,
       `**Max Allocated Steps:** \`${maxSteps}\`  `,
-      `**Sub-Pixel Bus:** \`VACT Direct3D11 60 FPS GPU Vector DAG\`  `,
+      `**Sub-Pixel Bus:** \`AI2PC/3.0 Direct3D11 60 FPS GPU Vector DAG\`  `,
       `**Vision Token Overhead:** \`$0.00 (Zero raster frame tokens — 100% Vector AST)\`  `,
       ``,
       `---`,
@@ -236,7 +236,7 @@ export class MissionLogger {
       result.finalMessage ? `| **Final Outcome Message** | *${result.finalMessage}* |` : ``,
       ``,
       `---`,
-      `*Generated automatically by VACT Protocol Telemetry Core.*`,
+      `*Generated automatically by AI2PC Protocol Telemetry Core.*`,
       ``,
     ].filter(Boolean).join('\n');
 

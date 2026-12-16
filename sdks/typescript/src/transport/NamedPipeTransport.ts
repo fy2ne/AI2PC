@@ -1,76 +1,67 @@
 /**
- * NamedPipeTransport — Windows Named Pipe IPC transport for the VACT protocol.
+ * NamedPipeTransport — cross-platform IPC transport for AI2PC/3.0.
  *
- * Connects to the `vactd` daemon via the Named Pipe at `\\.\pipe\VACT` (or a
- * custom path). Handles framing via {@link FrameDecoder}, reconnection logic,
- * and proper lifecycle management.
- *
- * Platform: **Windows only** (Named Pipes are a Win32 API).
- * Node.js represents Named Pipes as `net.Socket` with a path string — no
- * additional native modules required.
+ * Connects to `ai2pcd` over TCP loopback (`127.0.0.1:4242`) with fallback to
+ * Windows Named Pipe (`\\.\pipe\AI2PC`) or Unix Domain Socket.
+ * Supports both canonical `b"A2PC"` v3 binary framing and UTF-8 JSON framing.
  */
 
 import * as net from 'net';
 import EventEmitter from 'eventemitter3';
 
 import type { ITransport, TransportEvents, TransportState } from './ITransport.js';
-import type { ServerMessage, ClientMessage } from '../types/index.js';
-import { VactConnectionError, VactProtocolError } from '../errors/VactError.js';
-import { FrameDecoder, encodeFrame } from './framing.js';
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Options
-// ─────────────────────────────────────────────────────────────────────────────
+import type { ServerMessage, ClientMessage, CodecKind } from '../types/index.js';
+import { Ai2pcConnectionError, Ai2pcProtocolError } from '../errors/Ai2pcError.js';
+import { RawFrameDecoder, encodeFrame, encodeRawFrame } from './framing.js';
+import { isAi2pcBinary, encodeIpcBinary, decodeIpcBinary } from './wire.js';
 
 export interface NamedPipeTransportOptions {
-  /**
-   * Full named pipe path.
-   * @default `"\\\\.\\pipe\\VACT"`
-   */
+  /** Named pipe (Windows) or Unix socket path. Default: `\\.\pipe\AI2PC`. */
   pipePath?: string;
-
-  /**
-   * Connection timeout in milliseconds.
-   * @default 5000
-   */
+  /** TCP loopback host. Default: `127.0.0.1`. */
+  host?: string;
+  /** TCP loopback port. Default: `4242`. */
+  port?: number;
+  /** Connection timeout in milliseconds. Default: `5000`. */
   connectTimeoutMs?: number;
+  /** Outbound wire codec (`'binary'` default, `'json'` opt-in). */
+  codec?: CodecKind;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Implementation
-// ─────────────────────────────────────────────────────────────────────────────
+export const DEFAULT_PIPE_PATH = '\\\\.\\pipe\\AI2PC';
+export const DEFAULT_TCP_HOST = '127.0.0.1';
+export const DEFAULT_TCP_PORT = 4242;
 
-/** Default named pipe path used by `vactd`. */
-export const DEFAULT_PIPE_PATH = '\\\\.\\pipe\\VACT';
-
-/**
- * Production transport implementation using Windows Named Pipes.
- *
- * Named Pipes in Node.js are accessed via `net.createConnection({ path })` —
- * identical API to Unix domain sockets, just with a Win32 path string.
- */
 export class NamedPipeTransport
   extends EventEmitter<TransportEvents>
   implements ITransport
 {
   private readonly _pipePath: string;
+  private readonly _host: string;
+  private readonly _port: number;
   private readonly _connectTimeoutMs: number;
+  private _codec: CodecKind;
 
   private _socket: net.Socket | null = null;
-  private _decoder: FrameDecoder | null = null;
+  private _decoder: RawFrameDecoder | null = null;
   private _state: TransportState = 'disconnected';
 
   public constructor(options: NamedPipeTransportOptions = {}) {
     super();
     this._pipePath = options.pipePath ?? DEFAULT_PIPE_PATH;
+    this._host = options.host ?? DEFAULT_TCP_HOST;
+    this._port = options.port ?? DEFAULT_TCP_PORT;
     this._connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
+    this._codec = options.codec ?? 'binary';
   }
 
   public get state(): TransportState {
     return this._state;
   }
 
-  // ── connect ────────────────────────────────────────────────────────────────
+  public setCodec(codec: CodecKind): void {
+    this._codec = codec;
+  }
 
   public connect(): Promise<void> {
     if (this._state === 'connected') {
@@ -78,7 +69,7 @@ export class NamedPipeTransport
     }
     if (this._state === 'connecting') {
       return Promise.reject(
-        new VactConnectionError(this._pipePath, 'Connection already in progress'),
+        new Ai2pcConnectionError(this._pipePath, 'Connection already in progress'),
       );
     }
 
@@ -86,7 +77,10 @@ export class NamedPipeTransport
 
     return new Promise<void>((resolve, reject) => {
       let isResolved = false;
-      let tcpAttempt: net.Socket | null = net.createConnection({ port: 4242, host: '127.0.0.1' });
+      let tcpAttempt: net.Socket | null = net.createConnection({
+        port: this._port,
+        host: this._host,
+      });
 
       const timeout = setTimeout(() => {
         if (!isResolved) {
@@ -94,16 +88,16 @@ export class NamedPipeTransport
           this._state = 'disconnected';
           tcpAttempt?.destroy();
           reject(
-            new VactConnectionError(
+            new Ai2pcConnectionError(
               this._pipePath,
-              `Connection to vactd timed out after ${this._connectTimeoutMs}ms. ` +
-              'Is vactd running? Run "vactd start" and try again.',
+              `Connection to ai2pcd timed out after ${String(this._connectTimeoutMs)}ms. ` +
+                'Is ai2pcd running? Run "ai2pcd start" and try again.',
             ),
           );
         }
       }, this._connectTimeoutMs);
 
-      const onConnect = (sock: net.Socket) => {
+      const onConnect = (sock: net.Socket): void => {
         if (isResolved) return;
         isResolved = true;
         clearTimeout(timeout);
@@ -114,7 +108,7 @@ export class NamedPipeTransport
       };
 
       tcpAttempt.once('connect', () => {
-        onConnect(tcpAttempt!);
+        if (tcpAttempt) onConnect(tcpAttempt);
       });
 
       tcpAttempt.once('error', () => {
@@ -122,7 +116,6 @@ export class NamedPipeTransport
         tcpAttempt = null;
         if (isResolved) return;
 
-        // Fallback to Windows Named Pipe
         const pipeSock = net.createConnection({ path: this._pipePath });
         pipeSock.once('connect', () => {
           onConnect(pipeSock);
@@ -133,10 +126,10 @@ export class NamedPipeTransport
           clearTimeout(timeout);
           this._state = 'disconnected';
           reject(
-            new VactConnectionError(
+            new Ai2pcConnectionError(
               this._pipePath,
-              `Failed to connect to vactd at "${this._pipePath}": ${(err as NodeJS.ErrnoException).message}. ` +
-              'Ensure vactd is running and the pipe path is correct.',
+              `Failed to connect to ai2pcd at "${this._pipePath}": ${(err as NodeJS.ErrnoException).message}. ` +
+                'Ensure ai2pcd is running and the endpoint is reachable.',
               err,
             ),
           );
@@ -145,28 +138,29 @@ export class NamedPipeTransport
     });
   }
 
-  // ── send ───────────────────────────────────────────────────────────────────
-
   public send(msg: ClientMessage): Promise<void> {
     if (this._state !== 'connected' || !this._socket) {
       return Promise.reject(
-        new VactConnectionError(
+        new Ai2pcConnectionError(
           this._pipePath,
           `Cannot send message in state "${this._state}": transport is not connected.`,
         ),
       );
     }
 
-    const frame = encodeFrame(msg);
+    const frame =
+      this._codec === 'binary'
+        ? encodeRawFrame(encodeIpcBinary(msg))
+        : encodeFrame(msg);
     const socket = this._socket;
 
     return new Promise<void>((resolve, reject) => {
       socket.write(frame, (err) => {
         if (err) {
           reject(
-            new VactConnectionError(
+            new Ai2pcConnectionError(
               this._pipePath,
-              `Write to pipe failed: ${err.message}`,
+              `Write to transport failed: ${err.message}`,
               err,
             ),
           );
@@ -176,8 +170,6 @@ export class NamedPipeTransport
       });
     });
   }
-
-  // ── close ──────────────────────────────────────────────────────────────────
 
   public close(): void {
     if (this._state === 'closed') return;
@@ -190,12 +182,9 @@ export class NamedPipeTransport
     this._decoder = null;
   }
 
-  // ── Private: socket event wiring ───────────────────────────────────────────
-
   private _attachSocketListeners(socket: net.Socket): void {
-    // Create a fresh decoder for this connection
-    this._decoder = new FrameDecoder((jsonStr) => {
-      this._onRawFrame(jsonStr);
+    this._decoder = new RawFrameDecoder((payload) => {
+      this._onRawFrame(payload);
     });
 
     const decoder = this._decoder;
@@ -204,10 +193,10 @@ export class NamedPipeTransport
       try {
         decoder.push(chunk);
       } catch (err) {
-        if (err instanceof VactProtocolError) {
+        if (err instanceof Ai2pcProtocolError) {
           this.emit('error', err);
         } else {
-          this.emit('error', new VactProtocolError('Unexpected framing error', undefined, err));
+          this.emit('error', new Ai2pcProtocolError('Unexpected framing error', undefined, err));
         }
       }
     });
@@ -216,7 +205,7 @@ export class NamedPipeTransport
       if (this._state !== 'closed') {
         this._state = 'disconnected';
         this._socket = null;
-        this.emit('close', 'Named pipe closed by remote (vactd shutdown or crash)');
+        this.emit('close', 'Transport closed by remote (ai2pcd shutdown or crash)');
       }
     });
 
@@ -224,9 +213,9 @@ export class NamedPipeTransport
       if (this._state !== 'closed') {
         this.emit(
           'error',
-          new VactConnectionError(
+          new Ai2pcConnectionError(
             this._pipePath,
-            `Named pipe error: ${err.message}`,
+            `Transport error: ${err.message}`,
             err,
           ),
         );
@@ -234,25 +223,38 @@ export class NamedPipeTransport
     });
   }
 
-  // ── Private: message parsing ───────────────────────────────────────────────
+  private _onRawFrame(payload: Buffer): void {
+    if (isAi2pcBinary(payload)) {
+      try {
+        const msg = decodeIpcBinary(payload);
+        this.emit('message', msg as ServerMessage);
+      } catch (err) {
+        this.emit(
+          'error',
+          err instanceof Ai2pcProtocolError
+            ? err
+            : new Ai2pcProtocolError('Failed to decode binary frame from ai2pcd', undefined, err),
+        );
+      }
+      return;
+    }
 
-  private _onRawFrame(jsonStr: string): void {
+    const jsonStr = payload.toString('utf8');
     let parsed: unknown;
     try {
       parsed = JSON.parse(jsonStr) as unknown;
     } catch (err) {
       this.emit(
         'error',
-        new VactProtocolError(
-          'Failed to parse JSON frame from vactd',
-          jsonStr.slice(0, 256), // first 256 chars for diagnostics
+        new Ai2pcProtocolError(
+          'Failed to parse JSON frame from ai2pcd',
+          jsonStr.slice(0, 256),
           err,
         ),
       );
       return;
     }
 
-    // Validate it has at least a 'type' discriminator
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
@@ -261,7 +263,7 @@ export class NamedPipeTransport
     ) {
       this.emit(
         'error',
-        new VactProtocolError(
+        new Ai2pcProtocolError(
           'Received IPC frame with missing or non-string "type" field',
           jsonStr.slice(0, 256),
         ),
@@ -269,7 +271,6 @@ export class NamedPipeTransport
       return;
     }
 
-    // Trusted cast — validated by daemon, further validation in StateManager
     this.emit('message', parsed as ServerMessage);
   }
 }

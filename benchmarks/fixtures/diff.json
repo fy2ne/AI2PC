@@ -1,0 +1,65 @@
+{
+  "type": "DIFF",
+  "seq": 43,
+  "ack_seq": 42,
+  "viewport": {
+    "origin_x": 0,
+    "origin_y": 0,
+    "width": 1920,
+    "height": 1080,
+    "scale_factor": 1.25
+  },
+  "active_window": "Editor — Saved",
+  "mutations": [
+    {
+      "op": "INSERT",
+      "parent_id": 0,
+      "node": {
+        "id": 16777219,
+        "type": "CONTAINER",
+        "bounds": [
+          300,
+          300,
+          600,
+          460
+        ],
+        "label": "Dialog",
+        "taint": {
+          "integrity": "TRUSTED",
+          "confidentiality": "INTERNAL"
+        }
+      }
+    },
+    {
+      "op": "REPARENT",
+      "id": 16777217,
+      "new_parent_id": 16777219,
+      "index": 0
+    },
+    {
+      "op": "REMOVE",
+      "id": 16777218
+    },
+    {
+      "op": "MOVE_BATCH",
+      "dx": 0,
+      "dy": -48,
+      "ids": [
+        16777217,
+        16777219
+      ]
+    },
+    {
+      "op": "UPDATE",
+      "id": 16777217,
+      "patch": {
+        "dirty_mask": 131092,
+        "label": "Saved",
+        "taint": {
+          "integrity": "TRUSTED",
+          "confidentiality": "PUBLIC"
+        }
+      }
+    }
+  ]
+}

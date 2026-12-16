@@ -1,0 +1,9 @@
+{
+  "type": "ACTION_RESULT",
+  "req_id": 7,
+  "action": "CLICK",
+  "target_id": 16777217,
+  "route": "DIRECT",
+  "ok": true,
+  "simulated": true
+}

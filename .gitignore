@@ -28,6 +28,7 @@ Cargo.lock
 *.db-shm
 *.db-wal
 vact_memory.db*
+ai2pc_memory.db*
 
 # Node / TypeScript
 node_modules/
@@ -53,9 +54,13 @@ build/
 **/logs/mission_*.md
 *.log
 
-# Debug dumps & scratch files
+# Debug dumps, scratch files & local agent/verification artifacts
 debug_*.*
 scratch/
+.agents/
+.fy2/ledger/
+.fy2/witnesses/
+.fy2/scratch/
 
 # Operating System & IDE
 .DS_Store
@@ -65,6 +70,6 @@ Thumbs.db
 *.swp
 *.swo
 
-# Dedicated Website (Separate repository fy2ne/VACT-website)
+# Dedicated Website (Separate repository fy2ne/AI2PC-website)
 /website/
 .wrangler/

@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import type { SceneGraph } from 'vact-sdk';
+import type { SceneGraph } from 'ai2pc';
 import { renderSpatialWireframe, isConsoleNoise } from '../wireframe.js';
 
 describe('2D Spatial UI Wireframe Renderer', () => {
   const mockScene: SceneGraph = {
+    protocol: 'AI2PC/3.0',
     seq: 100,
     timestamp_us: 1000,
     viewport: { width: 1600, height: 900, scale_factor: 1.0 },

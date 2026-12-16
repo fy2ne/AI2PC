@@ -1,13 +1,12 @@
 /**
- * Autonomous VACT Agent Execution Engine
+ * Autonomous AI2PC Agent Execution Engine
  */
 
 import * as path from 'path';
-import { VactClient, type SceneNode } from 'vact-sdk';
+import { Ai2pcClient, type CapabilityMode, type SceneNode } from 'ai2pc';
 import type { ILLMProvider } from './providers/base.js';
 import type { AgentMissionResult, StepTrace, AgentActionChoice } from './types.js';
 import { buildUserPrompt, formatSceneForNeedle } from './prompt.js';
-import { ParallelClient } from './tools/parallel.js';
 import { MissionLogger } from './logger.js';
 
 export interface AgentRunnerOptions {
@@ -15,7 +14,9 @@ export interface AgentRunnerOptions {
   mission: string;
   maxSteps?: number;
   onStep?: (trace: StepTrace) => void;
-  vactClient?: VactClient;
+  client?: Ai2pcClient;
+  mode?: CapabilityMode;
+  token?: string;
   logsDir?: string;
 }
 
@@ -24,9 +25,8 @@ export class AgentRunner {
   private readonly _mission: string;
   private readonly _maxSteps: number;
   private readonly _onStep?: (trace: StepTrace) => void;
-  private readonly _parallel = new ParallelClient();
   private readonly _logger: MissionLogger;
-  private _client: VactClient;
+  private _client: Ai2pcClient;
 
   public constructor(options: AgentRunnerOptions) {
     this._provider = options.provider;
@@ -34,7 +34,17 @@ export class AgentRunner {
     this._maxSteps = options.maxSteps ?? 15;
     this._onStep = options.onStep;
     this._logger = new MissionLogger(options.logsDir);
-    this._client = options.vactClient ?? new VactClient({ handshakeTimeoutMs: 15000, actionTimeoutMs: 10000 });
+    const rawMode = (options.mode ?? process.env['AI2PC_MODE'] ?? 'OBSERVE').toUpperCase();
+    const mode = (['OBSERVE', 'PLAN', 'ASSIST', 'ACT'].includes(rawMode) ? rawMode : 'OBSERVE') as CapabilityMode;
+    const token = options.token ?? process.env['AI2PC_TOKEN'];
+    this._client =
+      options.client ??
+      new Ai2pcClient({
+        handshakeTimeoutMs: 15000,
+        actionTimeoutMs: 10000,
+        mode,
+        ...(token ? { token } : {}),
+      });
   }
 
   public get logger(): MissionLogger {
@@ -55,7 +65,7 @@ export class AgentRunner {
     const relLogPath = path.relative(process.cwd(), logInfo.mdPath).replace(/\\/g, '/');
     console.log(`\x1b[96m📁 [MISSION TELEMETRY LOG]:\x1b[0m \x1b[1m\x1b[93m${relLogPath}\x1b[0m`);
 
-    // 1. Connect to VACT daemon with auto-retry
+    // 1. Connect to AI2PC daemon with auto-retry
     let connected = false;
     let lastError: Error | null = null;
     const maxConnectAttempts = 10;
@@ -67,14 +77,14 @@ export class AgentRunner {
       } catch (err) {
         lastError = err as Error;
         if (attempt < maxConnectAttempts) {
-          process.stdout.write(`\r⏳ Connecting to vactd daemon (attempt ${attempt}/${maxConnectAttempts})...`);
+          process.stdout.write(`\r⏳ Connecting to ai2pcd daemon (attempt ${attempt}/${maxConnectAttempts})...`);
           await new Promise((r) => setTimeout(r, 1000));
         }
       }
     }
 
     if (!connected) {
-      const connErr = `[DAEMON CONNECTION ERROR] Could not connect to vactd: ${lastError?.message}. Ensure "cargo run -p vactd -- start" is running in Terminal 1.`;
+      const connErr = `[DAEMON CONNECTION ERROR] Could not connect to ai2pcd: ${lastError?.message}. Ensure "cargo run -p ai2pcd -- start" is running in Terminal 1.`;
       this._logger.finishMission({
         completed: false,
         finalMessage: connErr,
@@ -88,7 +98,7 @@ export class AgentRunner {
       }
       throw new Error(connErr);
     }
-    process.stdout.write(`\r✅ Connected to VACT Direct3D11 Vector Engine successfully!          \n`);
+    process.stdout.write(`\r✅ Connected to AI2PC Direct3D11 Vector Engine successfully!          \n`);
 
     // 2. Wait for initial scene graph snapshot to hydrate
     let sceneGraph;
@@ -213,8 +223,8 @@ export class AgentRunner {
         continue;
       }
 
-      // Dispatch physical hardware action or built-in tool via vact-sdk
-      let route: 'DIRECT' | 'GHOST' | undefined;
+      // Dispatch physical hardware action via ai2pc SDK
+      let route: string | undefined;
       let success = false;
       let errorMsg: string | undefined;
 
@@ -289,18 +299,9 @@ export class AgentRunner {
               break;
             }
             case 'SEARCH': {
-              const query = choice.query ?? choice.text ?? choice.thought ?? 'cinematic 4K drone footage 60fps';
-              const searchRes = await this._parallel.search(query);
-              route = 'DIRECT';
-              success = true;
-              for (const item of searchRes.results) {
-                const summary = `[${item.title}] ${item.snippet}`;
-                if (!retrievedAssets.includes(summary)) {
-                  retrievedAssets.push(summary);
-                }
-              }
-              const resultSnippets = searchRes.results.map((r) => `[${r.title}] ${r.snippet}`).join(' | ');
-              errorMsg = `Parallel Search returned ${searchRes.results.length} asset(s): ${resultSnippets.slice(0, 150)}...`;
+              route = undefined;
+              success = false;
+              errorMsg = 'SEARCH tool is not available in offline AI2PC agent runner';
               break;
             }
             default: {
@@ -377,7 +378,7 @@ export class AgentRunner {
           predicate: isLaunchKey ? (g) => g.active_window !== currentGraph.active_window : undefined,
         });
       } catch {
-        const delayOverride = parseInt(process.env['VACT_STEP_DELAY_MS'] ?? '', 10);
+        const delayOverride = parseInt(process.env['AI2PC_STEP_DELAY_MS'] ?? '', 10);
         const waitMs = !Number.isNaN(delayOverride) && delayOverride >= 0 ? delayOverride : 150;
         await new Promise((r) => setTimeout(r, waitMs));
       }

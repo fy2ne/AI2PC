@@ -1,0 +1,11 @@
+{
+  "type": "ACTION",
+  "req_id": 7,
+  "action": "CLICK",
+  "target_id": 16777217,
+  "label": "Save",
+  "expected_seq": 43,
+  "expected_dhash": 81985529216486895,
+  "humanize": true,
+  "verify_ms": 120
+}

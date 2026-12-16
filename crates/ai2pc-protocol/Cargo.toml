@@ -1,0 +1,15 @@
+[package]
+name        = "ai2pc-protocol"
+description = "Canonical AI2PC/3.0 binary/JSON wire codec and generational scene-graph diff engine (formerly VACT)."
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+homepage.workspace   = true
+
+[dependencies]
+log.workspace        = true
+serde.workspace      = true
+serde_json.workspace = true
+ai2pc-core = { version = "1.0.0", path = "../ai2pc-core" }

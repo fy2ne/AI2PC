@@ -1,0 +1,77 @@
+{
+  "type": "SNAPSHOT",
+  "protocol": "AI2PC/3.0",
+  "seq": 42,
+  "timestamp_us": 1700000000000,
+  "viewport": {
+    "origin_x": -1920,
+    "origin_y": 0,
+    "width": 1920,
+    "height": 1080,
+    "scale_factor": 1.5
+  },
+  "active_window": "Editor",
+  "root": {
+    "id": 0,
+    "type": "CONTAINER",
+    "bounds": [
+      -1920,
+      0,
+      0,
+      1080
+    ],
+    "taint": {
+      "integrity": "TRUSTED",
+      "confidentiality": "PUBLIC"
+    },
+    "children": [
+      {
+        "id": 16777217,
+        "type": "BUTTON",
+        "bounds": [
+          100,
+          120,
+          220,
+          156
+        ],
+        "label": "Save",
+        "focused": true,
+        "interactable": true,
+        "hovered": true,
+        "pressed": false,
+        "animating": false,
+        "velocity": [
+          -2,
+          4
+        ],
+        "motion": 18,
+        "taint": {
+          "integrity": "UNTRUSTED",
+          "confidentiality": "INTERNAL"
+        },
+        "source": "ocr",
+        "class_name": "Button",
+        "phash": "0123456789abcdef",
+        "color": "blue",
+        "color_hex": "#2563EB"
+      },
+      {
+        "id": 16777218,
+        "type": "INPUT_FIELD",
+        "bounds": [
+          100,
+          180,
+          420,
+          214
+        ],
+        "label": "Password",
+        "interactable": true,
+        "taint": {
+          "integrity": "UNTRUSTED",
+          "confidentiality": "SECRET"
+        },
+        "source": "ocr"
+      }
+    ]
+  }
+}

@@ -9,7 +9,7 @@ import * as os from 'os';
 import { MissionLogger } from '../logger.js';
 
 describe('MissionLogger', () => {
-  const tempDir = path.join(os.tmpdir(), `vact-test-logs-${Date.now()}`);
+  const tempDir = path.join(os.tmpdir(), `ai2pc-test-logs-${Date.now()}`);
 
   afterEach(() => {
     try {
@@ -32,7 +32,7 @@ describe('MissionLogger', () => {
     expect(fs.existsSync(jsonPath)).toBe(true);
 
     const initialMd = fs.readFileSync(mdPath, 'utf-8');
-    expect(initialMd).toContain('VACT Agent Telemetry Log');
+    expect(initialMd).toContain('AI2PC Agent Telemetry Log');
     expect(initialMd).toContain('Search drone footage and align audio');
     expect(initialMd).toContain('needle3');
   });

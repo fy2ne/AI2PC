@@ -1,7 +1,7 @@
 /**
  * Provider Factory
  *
- * VACT agent runner is currently single-backend: the offline Needle Local
+ * AI2PC agent runner is currently single-backend: the offline Needle Local
  * engine (see providers/needle.ts). The ILLMProvider interface stays so a
  * future fast local backend can drop in without touching the runner.
  */
@@ -33,7 +33,7 @@ export function getProvider(
 
     default:
       throw new Error(
-        `Invalid backend: "${backend}". VACT agent runner currently supports only 'needle' (offline Needle Local).`
+        `Invalid backend: "${backend}". AI2PC agent runner currently supports only 'needle' (offline Needle Local).`
       );
   }
 }

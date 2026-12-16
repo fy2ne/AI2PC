@@ -1,0 +1,10 @@
+{
+  "type": "ACTION_VERIFIED",
+  "req_id": 7,
+  "action": "CLICK",
+  "target_id": 16777217,
+  "ok": true,
+  "caused_deltas": 3,
+  "target_changed": true,
+  "seq": 44
+}

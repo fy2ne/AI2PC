@@ -5,7 +5,7 @@
  * giving LLMs direct visual understanding of UI layout without transmitting raster image pixels.
  */
 
-import type { SceneGraph, SceneNode, Bounds } from 'vact-sdk';
+import type { SceneGraph, SceneNode, Bounds } from 'ai2pc';
 
 export interface WireframeOptions {
   cols?: number;
@@ -17,7 +17,7 @@ export interface WireframeOptions {
  */
 export function isConsoleNoise(label?: string): boolean {
   if (!label) return false;
-  return /npm\.cmd|vact-agent|tsx src|\[\s*STEP|NEEDLE REASONING|Terminate batch job|cd apps|C:\\Users|SYSTEM CORE TELEMETRY|Direct3D11 Vector Engine|Sub-Pixel Bus|Vision Overhead|Action:|status:\s*SUCCESS|The system cannot find the path|logs\/mission_|dev --fast|Parallel Search returned|Active Model:|Session Timestamp|vact-protocol|vactd|C:\\Windows\\system32/i.test(
+  return /npm\.cmd|ai2pc-agent|tsx src|\[\s*STEP|NEEDLE REASONING|Terminate batch job|cd apps|SYSTEM CORE TELEMETRY|Direct3D11 Vector Engine|Sub-Pixel Bus|Vision Overhead|Action:|status:\s*SUCCESS|The system cannot find the path|logs\/mission_|dev --fast|Parallel Search returned|Active Model:|Session Timestamp|ai2pc-protocol|ai2pcd|\\Windows\\system32/i.test(
     label
   );
 }

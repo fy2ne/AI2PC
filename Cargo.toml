@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/vactd",
-    "crates/vact-core",
-    "crates/vact-protocol",
+    "crates/ai2pcd",
+    "crates/ai2pc-core",
+    "crates/ai2pc-protocol",
 ]
 
 [workspace.package]
-version      = "0.1.0"
+version      = "1.0.0"
 edition      = "2021"
-authors      = ["fy2ne <hello@fy2ne.me>"]
+authors      = ["fy2ne"]
 license      = "Apache-2.0"
-repository   = "https://github.com/fy2ne/VACT"
-homepage     = "https://fy2ne.me"
+repository   = "https://github.com/fy2ne/AI2PC"
+homepage     = "https://github.com/fy2ne/AI2PC"
 
 [workspace.dependencies]
 log        = "0.4"
@@ -44,6 +44,8 @@ windows    = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
     "Win32_System_Threading",
