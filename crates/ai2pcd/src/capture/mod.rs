@@ -52,10 +52,11 @@ use windows::{
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
                 ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_FLAG,
-                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG,
-                D3D11_MAP_READ, D3D11_RESOURCE_MISC_FLAG, D3D11_SDK_VERSION,
-                D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-                D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+                D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ, D3D11_RESOURCE_MISC_FLAG,
+                D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+                D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
             },
             Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
             Dxgi::{
@@ -134,6 +135,8 @@ pub struct DxgiCapture {
     /// promptly while `pass0` samples directly from VRAM with zero CPU upload.
     gpu_tex: ID3D11Texture2D,
     gpu_srv: ID3D11ShaderResourceView,
+    /// Small reusable staging texture for `CopySubresourceRegion` dirty crops.
+    crop_staging: Option<(u32, u32, ID3D11Texture2D)>,
     has_staging_copy: bool,
     width: u32,
     height: u32,
@@ -307,6 +310,7 @@ impl DxgiCapture {
                 staging,
                 gpu_tex,
                 gpu_srv,
+                crop_staging: None,
                 has_staging_copy: false,
                 width,
                 height,
@@ -479,6 +483,75 @@ impl DxgiCapture {
             }
             self.context.Unmap(&dst, 0);
             Ok(data)
+        }
+    }
+
+    /// Zero-copy dirty-crop readback from `gpu_tex` via `CopySubresourceRegion`.
+    /// Only the requested `[x1, y1, x2, y2]` region crosses PCI-e — never the full desktop.
+    pub fn crop_region(&mut self, rect: [u32; 4]) -> Result<(u32, u32, Vec<u8>)> {
+        let [x1, y1, x2, y2] = rect;
+        let cw = x2.saturating_sub(x1).min(self.width.saturating_sub(x1));
+        let ch = y2.saturating_sub(y1).min(self.height.saturating_sub(y1));
+        if cw == 0 || ch == 0 {
+            return Ok((0, 0, Vec::new()));
+        }
+
+        unsafe {
+            let need_realloc = match &self.crop_staging {
+                Some((sw, sh, _)) => *sw < cw || *sh < ch,
+                None => true,
+            };
+            if need_realloc {
+                let alloc_w = cw.next_power_of_two().min(self.width).max(cw);
+                let alloc_h = ch.next_power_of_two().min(self.height).max(ch);
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: alloc_w,
+                    Height: alloc_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                self.crop_staging = Some((alloc_w, alloc_h, tex.unwrap()));
+            }
+
+            let (_, _, ref crop_tex) = self.crop_staging.as_ref().unwrap();
+            let dst: ID3D11Resource = crop_tex.cast()?;
+            let src: ID3D11Resource = self.gpu_tex.cast()?;
+            let src_box = D3D11_BOX {
+                left: x1,
+                top: y1,
+                front: 0,
+                right: x1 + cw,
+                bottom: y1 + ch,
+                back: 1,
+            };
+            self.context
+                .CopySubresourceRegion(&dst, 0, 0, 0, 0, &src, 0, Some(&src_box));
+
+            let mut mapped = Default::default();
+            self.context
+                .Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let row_bytes = cw as usize * 4;
+            let mut out = vec![0u8; row_bytes * ch as usize];
+            let src_ptr =
+                std::slice::from_raw_parts(mapped.pData as *const u8, pitch * ch as usize);
+            for row in 0..ch as usize {
+                out[row * row_bytes..(row + 1) * row_bytes]
+                    .copy_from_slice(&src_ptr[row * pitch..row * pitch + row_bytes]);
+            }
+            self.context.Unmap(&dst, 0);
+            Ok((cw, ch, out))
         }
     }
 }
@@ -749,6 +822,42 @@ impl DesktopCapture {
                     "vram frame without dxgi capture",
                 )),
             },
+        }
+    }
+
+    /// Crop a sub-region `[x1, y1, x2, y2]` in monitor-local physical pixels.
+    /// Returns `(width, height, bgra_bytes, zero_copy)`.
+    pub fn crop_region(
+        &mut self,
+        rect: [u32; 4],
+        last_cpu: Option<&[u8]>,
+    ) -> Result<(u32, u32, Vec<u8>, bool)> {
+        match self {
+            Self::Dxgi(dxgi) => {
+                let (cw, ch, pixels) = dxgi.crop_region(rect)?;
+                Ok((cw, ch, pixels, true))
+            }
+            Self::Gdi(gdi) => {
+                let (w, h) = (gdi.width(), gdi.height());
+                let [x1, y1, x2, y2] = rect;
+                let cw = x2.saturating_sub(x1).min(w.saturating_sub(x1));
+                let ch = y2.saturating_sub(y1).min(h.saturating_sub(y1));
+                let Some(buf) = last_cpu else {
+                    return Ok((0, 0, Vec::new(), false));
+                };
+                if cw == 0 || ch == 0 || buf.len() < (w * h * 4) as usize {
+                    return Ok((0, 0, Vec::new(), false));
+                }
+                let row_bytes = cw as usize * 4;
+                let stride = w as usize * 4;
+                let mut out = vec![0u8; row_bytes * ch as usize];
+                for row in 0..ch as usize {
+                    let src_off = (y1 as usize + row) * stride + x1 as usize * 4;
+                    out[row * row_bytes..(row + 1) * row_bytes]
+                        .copy_from_slice(&buf[src_off..src_off + row_bytes]);
+                }
+                Ok((cw, ch, out, false))
+            }
         }
     }
 

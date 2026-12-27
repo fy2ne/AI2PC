@@ -95,6 +95,42 @@ class CapabilityMode(str, Enum):
             raise ValueError(f"Unknown capability mode: {value!r}") from None
 
 
+class CropFormat(str, Enum):
+    BGRA8 = "BGRA8"
+    RGBA8 = "RGBA8"
+
+    @classmethod
+    def from_wire(cls, value: object) -> "CropFormat":
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(str(value).upper())
+        except ValueError:
+            raise ValueError(f"Unknown crop format: {value!r}") from None
+
+
+class ChannelKind(str, Enum):
+    EXEC_READ = "EXEC_READ"
+    EXEC_WRITE = "EXEC_WRITE"
+    FS_READ = "FS_READ"
+
+    @classmethod
+    def from_wire(cls, value: object) -> "ChannelKind":
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(str(value).upper())
+        except ValueError:
+            raise ValueError(f"Unknown channel kind: {value!r}") from None
+
+
+MOD_SHIFT = 1 << 0
+MOD_CTRL = 1 << 1
+MOD_ALT = 1 << 2
+MOD_META = 1 << 3
+VALID_MODIFIERS = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_META
+
+
 @dataclass(frozen=True)
 class Taint:
     integrity: IntegrityLevel
@@ -541,6 +577,216 @@ class Action:
     expected_dhash: Optional[int] = None
     humanize: Optional[bool] = None
     verify_ms: Optional[int] = None
+    key_code: Optional[str] = None
+    hid_usage: Optional[int] = None
+    modifiers: Optional[int] = None
+    to_target_id: Optional[int] = None
+
+
+@dataclass
+class WaitPredicate:
+    kind: str = "NONE"
+    target_id: Optional[int] = None
+    text: Optional[str] = None
+    min_seq: Optional[int] = None
+    prev_dhash: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "WaitPredicate":
+        kind = str(data.get("kind", "NONE"))
+        return cls(
+            kind=kind,
+            target_id=int(data["target_id"]) if data.get("target_id") is not None else None,
+            text=data.get("text"),
+            min_seq=int(data["min_seq"]) if data.get("min_seq") is not None else None,
+            prev_dhash=int(data["prev_dhash"]) if data.get("prev_dhash") is not None else None,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"kind": self.kind}
+        if self.target_id is not None:
+            out["target_id"] = self.target_id
+        if self.text is not None:
+            out["text"] = self.text
+        if self.min_seq is not None:
+            out["min_seq"] = self.min_seq
+        if self.prev_dhash is not None:
+            out["prev_dhash"] = self.prev_dhash
+        return out
+
+
+@dataclass
+class ActionStep:
+    action: str
+    target_id: int
+    text: Optional[str] = None
+    delta_y: Optional[int] = None
+    vk: Optional[int] = None
+    label: Optional[str] = None
+    action_result: Optional[str] = None
+    expected_seq: Optional[int] = None
+    expected_dhash: Optional[int] = None
+    humanize: Optional[bool] = None
+    verify_ms: Optional[int] = None
+    key_code: Optional[str] = None
+    hid_usage: Optional[int] = None
+    modifiers: Optional[int] = None
+    to_target_id: Optional[int] = None
+    wait_until: Optional[WaitPredicate] = None
+    wait_timeout_ms: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ActionStep":
+        raw_wu = data.get("wait_until")
+        return cls(
+            action=str(data["action"]),
+            target_id=int(data["target_id"]),
+            text=data.get("text"),
+            delta_y=int(data["delta_y"]) if data.get("delta_y") is not None else None,
+            vk=int(data["vk"]) if data.get("vk") is not None else None,
+            label=data.get("label"),
+            action_result=data.get("action_result"),
+            expected_seq=int(data["expected_seq"]) if data.get("expected_seq") is not None else None,
+            expected_dhash=int(data["expected_dhash"]) if data.get("expected_dhash") is not None else None,
+            humanize=bool(data["humanize"]) if data.get("humanize") is not None else None,
+            verify_ms=int(data["verify_ms"]) if data.get("verify_ms") is not None else None,
+            key_code=data.get("key_code"),
+            hid_usage=int(data["hid_usage"]) if data.get("hid_usage") is not None else None,
+            modifiers=int(data["modifiers"]) if data.get("modifiers") is not None else None,
+            to_target_id=int(data["to_target_id"]) if data.get("to_target_id") is not None else None,
+            wait_until=WaitPredicate.from_dict(raw_wu) if isinstance(raw_wu, dict) else None,
+            wait_timeout_ms=int(data["wait_timeout_ms"]) if data.get("wait_timeout_ms") is not None else None,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"action": self.action, "target_id": self.target_id}
+        for k in (
+            "text",
+            "delta_y",
+            "vk",
+            "label",
+            "action_result",
+            "expected_seq",
+            "expected_dhash",
+            "humanize",
+            "verify_ms",
+            "key_code",
+            "hid_usage",
+            "modifiers",
+            "to_target_id",
+            "wait_timeout_ms",
+        ):
+            v = getattr(self, k)
+            if v is not None:
+                out[k] = v
+        if self.wait_until is not None:
+            out["wait_until"] = self.wait_until.to_dict()
+        return out
+
+
+@dataclass
+class BatchStepResult:
+    index: int
+    action: str
+    target_id: int
+    route: str
+    ok: bool
+    simulated: bool = False
+    error: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "BatchStepResult":
+        return cls(
+            index=int(data["index"]),
+            action=str(data["action"]),
+            target_id=int(data["target_id"]),
+            route=str(data["route"]),
+            ok=bool(data["ok"]),
+            simulated=bool(data.get("simulated", False)),
+            error=data.get("error"),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "index": self.index,
+            "action": self.action,
+            "target_id": self.target_id,
+            "route": self.route,
+            "ok": self.ok,
+            "simulated": self.simulated,
+        }
+        if self.error is not None:
+            out["error"] = self.error
+        return out
+
+
+@dataclass
+class ActionBatch:
+    steps: List[ActionStep]
+    req_id: int = 0
+    stop_on_error: bool = True
+    stop_on_dhash_drift: bool = True
+    expected_seq: Optional[int] = None
+
+
+@dataclass
+class ActionBatchResult:
+    req_id: int
+    ok: bool
+    completed: int
+    simulated: bool = False
+    results: List[BatchStepResult] = field(default_factory=list)
+    error: Optional[str] = None
+
+
+@dataclass
+class CropQuery:
+    req_id: int = 0
+    target_id: Optional[int] = None
+    rect: Optional[List[int]] = None
+    target_dpi: Optional[float] = None
+    expected_seq: Optional[int] = None
+    format: CropFormat = CropFormat.BGRA8
+
+
+@dataclass
+class CropResult:
+    req_id: int
+    ok: bool
+    seq: int
+    rect: List[int]
+    width: int
+    height: int
+    format: CropFormat = CropFormat.BGRA8
+    zero_copy: bool = False
+    pixels: bytes = b""
+    error: Optional[str] = None
+
+
+@dataclass
+class ChannelCmd:
+    kind: ChannelKind
+    req_id: int = 0
+    program: Optional[str] = None
+    args: List[str] = field(default_factory=list)
+    path: Optional[str] = None
+    max_bytes: Optional[int] = None
+    timeout_ms: Optional[int] = None
+    source_node_id: Optional[int] = None
+    taint: Optional[Taint] = None
+
+
+@dataclass
+class ChannelResult:
+    req_id: int
+    kind: ChannelKind
+    ok: bool
+    simulated: bool = False
+    exit_code: Optional[int] = None
+    stdout: bytes = b""
+    stderr: bytes = b""
+    truncated: bool = False
+    error: Optional[str] = None
 
 
 @dataclass
@@ -575,6 +821,12 @@ IpcMessage = Union[
     Action,
     ActionResult,
     ActionVerified,
+    ActionBatch,
+    ActionBatchResult,
+    CropQuery,
+    CropResult,
+    ChannelCmd,
+    ChannelResult,
 ]
 
 
@@ -621,6 +873,10 @@ def message_from_dict(data: Dict[str, Any]) -> IpcMessage:
             expected_dhash=int(data["expected_dhash"]) if data.get("expected_dhash") is not None else None,
             humanize=bool(data["humanize"]) if data.get("humanize") is not None else None,
             verify_ms=int(data["verify_ms"]) if data.get("verify_ms") is not None else None,
+            key_code=data.get("key_code"),
+            hid_usage=int(data["hid_usage"]) if data.get("hid_usage") is not None else None,
+            modifiers=int(data["modifiers"]) if data.get("modifiers") is not None else None,
+            to_target_id=int(data["to_target_id"]) if data.get("to_target_id") is not None else None,
         )
     if msg_type == "ACTION_RESULT":
         return ActionResult(
@@ -641,6 +897,71 @@ def message_from_dict(data: Dict[str, Any]) -> IpcMessage:
             caused_deltas=int(data["caused_deltas"]),
             target_changed=bool(data["target_changed"]),
             seq=int(data["seq"]),
+            error=data.get("error"),
+        )
+    if msg_type == "ACTION_BATCH":
+        return ActionBatch(
+            req_id=int(data.get("req_id", 0)),
+            stop_on_error=bool(data.get("stop_on_error", True)),
+            stop_on_dhash_drift=bool(data.get("stop_on_dhash_drift", True)),
+            expected_seq=int(data["expected_seq"]) if data.get("expected_seq") is not None else None,
+            steps=[ActionStep.from_dict(s) for s in data.get("steps", [])],
+        )
+    if msg_type == "ACTION_BATCH_RESULT":
+        return ActionBatchResult(
+            req_id=int(data.get("req_id", 0)),
+            ok=bool(data["ok"]),
+            completed=int(data["completed"]),
+            simulated=bool(data.get("simulated", False)),
+            results=[BatchStepResult.from_dict(r) for r in data.get("results", [])],
+            error=data.get("error"),
+        )
+    if msg_type == "CROP_QUERY":
+        raw_rc = data.get("rect")
+        return CropQuery(
+            req_id=int(data.get("req_id", 0)),
+            target_id=int(data["target_id"]) if data.get("target_id") is not None else None,
+            rect=[int(x) for x in raw_rc] if raw_rc is not None else None,
+            target_dpi=float(data["target_dpi"]) if data.get("target_dpi") is not None else None,
+            expected_seq=int(data["expected_seq"]) if data.get("expected_seq") is not None else None,
+            format=CropFormat.from_wire(data.get("format", "BGRA8")),
+        )
+    if msg_type == "CROP_RESULT":
+        return CropResult(
+            req_id=int(data.get("req_id", 0)),
+            ok=bool(data["ok"]),
+            seq=int(data["seq"]),
+            rect=[int(x) for x in data["rect"]],
+            width=int(data["width"]),
+            height=int(data["height"]),
+            format=CropFormat.from_wire(data.get("format", "BGRA8")),
+            zero_copy=bool(data.get("zero_copy", False)),
+            pixels=bytes(int(b) for b in data.get("pixels", [])),
+            error=data.get("error"),
+        )
+    if msg_type == "CHANNEL_CMD":
+        raw_t = data.get("taint")
+        return ChannelCmd(
+            req_id=int(data.get("req_id", 0)),
+            kind=ChannelKind.from_wire(data["kind"]),
+            program=data.get("program"),
+            args=[str(a) for a in data.get("args", [])],
+            path=data.get("path"),
+            max_bytes=int(data["max_bytes"]) if data.get("max_bytes") is not None else None,
+            timeout_ms=int(data["timeout_ms"]) if data.get("timeout_ms") is not None else None,
+            source_node_id=int(data["source_node_id"]) if data.get("source_node_id") is not None else None,
+            taint=Taint.from_dict(raw_t) if isinstance(raw_t, dict) else None,
+        )
+    if msg_type == "CHANNEL_RESULT":
+        return ChannelResult(
+            req_id=int(data.get("req_id", 0)),
+            kind=ChannelKind.from_wire(data["kind"]),
+            ok=bool(data["ok"]),
+            simulated=bool(data.get("simulated", False)),
+            exit_code=int(data["exit_code"]) if data.get("exit_code") is not None else None,
+            stdout=bytes(int(b) for b in data.get("stdout", [])),
+            stderr=bytes(int(b) for b in data.get("stderr", [])),
+            truncated=bool(data.get("truncated", False)),
             error=data.get("error"),
         )
     raise ValueError(f"Unknown IPC message type: {msg_type!r}")
@@ -709,6 +1030,14 @@ def message_to_dict(msg: IpcMessage) -> Dict[str, Any]:
             out["humanize"] = msg.humanize
         if msg.verify_ms is not None:
             out["verify_ms"] = msg.verify_ms
+        if msg.key_code is not None:
+            out["key_code"] = msg.key_code
+        if msg.hid_usage is not None:
+            out["hid_usage"] = msg.hid_usage
+        if msg.modifiers is not None:
+            out["modifiers"] = msg.modifiers
+        if msg.to_target_id is not None:
+            out["to_target_id"] = msg.to_target_id
         return out
     if isinstance(msg, ActionResult):
         out = {
@@ -734,6 +1063,96 @@ def message_to_dict(msg: IpcMessage) -> Dict[str, Any]:
             "target_changed": msg.target_changed,
             "seq": msg.seq,
         }
+        if msg.error is not None:
+            out["error"] = msg.error
+        return out
+    if isinstance(msg, ActionBatch):
+        out = {
+            "type": "ACTION_BATCH",
+            "req_id": msg.req_id,
+            "stop_on_error": msg.stop_on_error,
+            "stop_on_dhash_drift": msg.stop_on_dhash_drift,
+            "steps": [s.to_dict() for s in msg.steps],
+        }
+        if msg.expected_seq is not None:
+            out["expected_seq"] = msg.expected_seq
+        return out
+    if isinstance(msg, ActionBatchResult):
+        out = {
+            "type": "ACTION_BATCH_RESULT",
+            "req_id": msg.req_id,
+            "ok": msg.ok,
+            "completed": msg.completed,
+            "simulated": msg.simulated,
+            "results": [r.to_dict() for r in msg.results],
+        }
+        if msg.error is not None:
+            out["error"] = msg.error
+        return out
+    if isinstance(msg, CropQuery):
+        out = {
+            "type": "CROP_QUERY",
+            "req_id": msg.req_id,
+            "format": msg.format.value,
+        }
+        if msg.target_id is not None:
+            out["target_id"] = msg.target_id
+        if msg.rect is not None:
+            out["rect"] = list(msg.rect)
+        if msg.target_dpi is not None:
+            out["target_dpi"] = msg.target_dpi
+        if msg.expected_seq is not None:
+            out["expected_seq"] = msg.expected_seq
+        return out
+    if isinstance(msg, CropResult):
+        out = {
+            "type": "CROP_RESULT",
+            "req_id": msg.req_id,
+            "ok": msg.ok,
+            "seq": msg.seq,
+            "rect": list(msg.rect),
+            "width": msg.width,
+            "height": msg.height,
+            "format": msg.format.value,
+            "zero_copy": msg.zero_copy,
+            "pixels": list(msg.pixels),
+        }
+        if msg.error is not None:
+            out["error"] = msg.error
+        return out
+    if isinstance(msg, ChannelCmd):
+        out = {
+            "type": "CHANNEL_CMD",
+            "req_id": msg.req_id,
+            "kind": msg.kind.value,
+            "args": list(msg.args),
+        }
+        if msg.program is not None:
+            out["program"] = msg.program
+        if msg.path is not None:
+            out["path"] = msg.path
+        if msg.max_bytes is not None:
+            out["max_bytes"] = msg.max_bytes
+        if msg.timeout_ms is not None:
+            out["timeout_ms"] = msg.timeout_ms
+        if msg.source_node_id is not None:
+            out["source_node_id"] = msg.source_node_id
+        if msg.taint is not None:
+            out["taint"] = msg.taint.to_dict()
+        return out
+    if isinstance(msg, ChannelResult):
+        out = {
+            "type": "CHANNEL_RESULT",
+            "req_id": msg.req_id,
+            "kind": msg.kind.value,
+            "ok": msg.ok,
+            "simulated": msg.simulated,
+            "stdout": list(msg.stdout),
+            "stderr": list(msg.stderr),
+            "truncated": msg.truncated,
+        }
+        if msg.exit_code is not None:
+            out["exit_code"] = msg.exit_code
         if msg.error is not None:
             out["error"] = msg.error
         return out

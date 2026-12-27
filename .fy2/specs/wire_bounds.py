@@ -70,6 +70,10 @@ MAX_STRING_POOL = 16_384
 MAX_DECODED_BYTES = 32 * 1024 * 1024
 MAX_MUTATIONS = 65_536
 MAX_CAPABILITIES = 256
+MAX_BATCH_STEPS = 64
+MAX_CROP_BYTES = 4 * 1024 * 1024
+MAX_CHANNEL_ARGS = 64
+MAX_CHANNEL_OUTPUT_BYTES = 1024 * 1024
 STRING_FIELDS_PER_NODE = 7
 NODE_STRUCT_OVERHEAD = 128
 
@@ -316,10 +320,27 @@ def verify_canonical_header_flags_bools_float() -> list[dict[str, Any]]:
     zero_f32 = FPVal(0.0, f32)
 
     valid_reserved = reserved == BitVecVal(0, 16)
-    valid_kind = And(ULE(BitVecVal(1, 8), kind), ULE(kind, BitVecVal(8, 8)))
+    valid_kind = And(ULE(BitVecVal(1, 8), kind), ULE(kind, BitVecVal(14, 8)))
     valid_hs_flags = (handshake_flags & BitVecVal(0xFC, 8)) == BitVecVal(0, 8)
     valid_diff_flags = (diff_meta_flags & BitVecVal(0xFC, 8)) == BitVecVal(0, 8)
-    valid_action_flags = (action_flags & BitVecVal(0xFE00, 16)) == BitVecVal(0, 16)
+    valid_action_flags = (action_flags & BitVecVal(0xE000, 16)) == BitVecVal(0, 16)
+    # Phase 1B additive action/batch/crop/channel canonical masks
+    step_flags = BitVec("step_flags", 16)
+    batch_flags = BitVec("batch_flags", 8)
+    crop_flags = BitVec("crop_flags", 8)
+    channel_flags = BitVec("channel_flags", 8)
+    modifiers = BitVec("modifiers", 8)
+    batch_steps = BitVec("batch_steps", 8)
+    crop_px_len = BitVec("crop_px_len", 32)
+    channel_out_len = BitVec("channel_out_len", 32)
+    valid_step_flags = (step_flags & BitVecVal(0x8000, 16)) == BitVecVal(0, 16)
+    valid_batch_flags = (batch_flags & BitVecVal(0xF8, 8)) == BitVecVal(0, 8)
+    valid_crop_flags = (crop_flags & BitVecVal(0xF0, 8)) == BitVecVal(0, 8)
+    valid_channel_flags = (channel_flags & BitVecVal(0xC0, 8)) == BitVecVal(0, 8)
+    valid_modifiers = (modifiers & BitVecVal(0xF0, 8)) == BitVecVal(0, 8)
+    valid_batch_steps = And(ULE(BitVecVal(1, 8), batch_steps), ULE(batch_steps, BitVecVal(MAX_BATCH_STEPS, 8)))
+    valid_crop_len = ULE(crop_px_len, BitVecVal(MAX_CROP_BYTES, 32))
+    valid_channel_out = ULE(channel_out_len, BitVecVal(MAX_CHANNEL_OUTPUT_BYTES, 32))
     # state_bits: bit 15 must be 0, and for each opt_bool pair (2k, 2k+1) k=0..5,
     # if present bit 2k is 0 then value bit 2k+1 must also be 0
     opt_bool_canonical = And(
@@ -351,6 +372,14 @@ def verify_canonical_header_flags_bools_float() -> list[dict[str, Any]]:
         valid_hs_flags,
         valid_diff_flags,
         valid_action_flags,
+        valid_step_flags,
+        valid_batch_flags,
+        valid_crop_flags,
+        valid_channel_flags,
+        valid_modifiers,
+        valid_batch_steps,
+        valid_crop_len,
+        valid_channel_out,
         valid_state_bits,
         valid_dirty_mask,
         valid_bool,
@@ -364,10 +393,18 @@ def verify_canonical_header_flags_bools_float() -> list[dict[str, Any]]:
         accepted,
         Or(
             reserved != BitVecVal(0, 16),
-            Not(And(ULE(BitVecVal(1, 8), kind), ULE(kind, BitVecVal(8, 8)))),
+            Not(And(ULE(BitVecVal(1, 8), kind), ULE(kind, BitVecVal(14, 8)))),
             (handshake_flags & BitVecVal(0xFC, 8)) != BitVecVal(0, 8),
             (diff_meta_flags & BitVecVal(0xFC, 8)) != BitVecVal(0, 8),
-            (action_flags & BitVecVal(0xFE00, 16)) != BitVecVal(0, 16),
+            (action_flags & BitVecVal(0xE000, 16)) != BitVecVal(0, 16),
+            (step_flags & BitVecVal(0x8000, 16)) != BitVecVal(0, 16),
+            (batch_flags & BitVecVal(0xF8, 8)) != BitVecVal(0, 8),
+            (crop_flags & BitVecVal(0xF0, 8)) != BitVecVal(0, 8),
+            (channel_flags & BitVecVal(0xC0, 8)) != BitVecVal(0, 8),
+            (modifiers & BitVecVal(0xF0, 8)) != BitVecVal(0, 8),
+            Not(And(ULE(BitVecVal(1, 8), batch_steps), ULE(batch_steps, BitVecVal(MAX_BATCH_STEPS, 8)))),
+            Not(ULE(crop_px_len, BitVecVal(MAX_CROP_BYTES, 32))),
+            Not(ULE(channel_out_len, BitVecVal(MAX_CHANNEL_OUTPUT_BYTES, 32))),
             (state_bits & BitVecVal(0x8000, 16)) != BitVecVal(0, 16),
             Not(opt_bool_canonical),
             (dirty_mask & BitVecVal(0xFFFC_0000, 32)) != BitVecVal(0, 32),
@@ -420,6 +457,10 @@ def main() -> int:
             "MAX_DECODED_BYTES": MAX_DECODED_BYTES,
             "MAX_MUTATIONS": MAX_MUTATIONS,
             "MAX_CAPABILITIES": MAX_CAPABILITIES,
+            "MAX_BATCH_STEPS": MAX_BATCH_STEPS,
+            "MAX_CROP_BYTES": MAX_CROP_BYTES,
+            "MAX_CHANNEL_ARGS": MAX_CHANNEL_ARGS,
+            "MAX_CHANNEL_OUTPUT_BYTES": MAX_CHANNEL_OUTPUT_BYTES,
         },
         "all_passed": all_passed,
         "checks": checks,

@@ -12,15 +12,25 @@ from .types import (
     DEFAULT_CAPABILITIES,
     PROTOCOL_VERSION,
     Action,
+    ActionBatch,
+    ActionBatchResult,
     ActionResult,
+    ActionStep,
     ActionVerified,
     CapabilityMode,
+    ChannelCmd,
+    ChannelKind,
+    ChannelResult,
+    CropFormat,
+    CropQuery,
+    CropResult,
     DiffFrame,
     Handshake,
     HandshakeAck,
     Heartbeat,
     IpcMessage,
     SceneGraph,
+    Taint,
     Viewport,
 )
 from .wire import decode_message, encode_message
@@ -211,8 +221,11 @@ class Ai2pcClient:
     def key(
         self,
         target_id: int,
-        vk: int,
+        vk: Optional[int] = None,
         *,
+        key_code: Optional[str] = None,
+        hid_usage: Optional[int] = None,
+        modifiers: Optional[int] = None,
         expected_seq: Optional[int] = None,
         expected_dhash: Optional[int] = None,
         humanize: Optional[bool] = None,
@@ -223,12 +236,157 @@ class Ai2pcClient:
             "KEY",
             target_id,
             vk=vk,
+            key_code=key_code,
+            hid_usage=hid_usage,
+            modifiers=modifiers,
             expected_seq=expected_seq,
             expected_dhash=expected_dhash,
             humanize=humanize,
             verify_ms=verify_ms,
             timeout_s=timeout_s,
         )
+
+    def hotkey(
+        self,
+        target_id: int,
+        key_code: str,
+        modifiers: int,
+        *,
+        expected_seq: Optional[int] = None,
+        expected_dhash: Optional[int] = None,
+        verify_ms: Optional[int] = None,
+        timeout_s: Optional[float] = None,
+    ) -> ActionResult:
+        return self._dispatch(
+            "HOTKEY",
+            target_id,
+            key_code=key_code,
+            modifiers=modifiers,
+            expected_seq=expected_seq,
+            expected_dhash=expected_dhash,
+            verify_ms=verify_ms,
+            timeout_s=timeout_s,
+        )
+
+    def drag(
+        self,
+        target_id: int,
+        to_target_id: int,
+        *,
+        expected_seq: Optional[int] = None,
+        expected_dhash: Optional[int] = None,
+        humanize: Optional[bool] = None,
+        timeout_s: Optional[float] = None,
+    ) -> ActionResult:
+        return self._dispatch(
+            "DRAG",
+            target_id,
+            to_target_id=to_target_id,
+            expected_seq=expected_seq,
+            expected_dhash=expected_dhash,
+            humanize=humanize,
+            timeout_s=timeout_s,
+        )
+
+    def action_batch(
+        self,
+        steps: List[ActionStep],
+        *,
+        stop_on_error: bool = True,
+        stop_on_dhash_drift: bool = True,
+        expected_seq: Optional[int] = None,
+        timeout_s: Optional[float] = None,
+    ) -> ActionBatchResult:
+        if not self.is_connected():
+            raise ConnectionError("Not connected to ai2pcd; call connect() first.")
+        self._req_id += 1
+        req_id = self._req_id
+        msg = ActionBatch(
+            req_id=req_id,
+            stop_on_error=stop_on_error,
+            stop_on_dhash_drift=stop_on_dhash_drift,
+            expected_seq=expected_seq,
+            steps=steps,
+        )
+        self._transport.send_frame(encode_message(msg, codec=self.codec))
+        deadline = time.monotonic() + (self.timeout_s if timeout_s is None else timeout_s)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Timed out waiting for ACTION_BATCH_RESULT")
+            incoming = self.next_message(timeout_s=left)
+            if isinstance(incoming, ActionBatchResult) and incoming.req_id == req_id:
+                return incoming
+
+    def crop(
+        self,
+        *,
+        target_id: Optional[int] = None,
+        rect: Optional[List[int]] = None,
+        target_dpi: Optional[float] = None,
+        expected_seq: Optional[int] = None,
+        fmt: CropFormat = CropFormat.BGRA8,
+        timeout_s: Optional[float] = None,
+    ) -> CropResult:
+        if not self.is_connected():
+            raise ConnectionError("Not connected to ai2pcd; call connect() first.")
+        self._req_id += 1
+        req_id = self._req_id
+        msg = CropQuery(
+            req_id=req_id,
+            target_id=target_id,
+            rect=rect,
+            target_dpi=target_dpi,
+            expected_seq=expected_seq,
+            format=fmt,
+        )
+        self._transport.send_frame(encode_message(msg, codec=self.codec))
+        deadline = time.monotonic() + (self.timeout_s if timeout_s is None else timeout_s)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Timed out waiting for CROP_RESULT")
+            incoming = self.next_message(timeout_s=left)
+            if isinstance(incoming, CropResult) and incoming.req_id == req_id:
+                return incoming
+
+    def channel(
+        self,
+        kind: ChannelKind,
+        *,
+        program: Optional[str] = None,
+        args: Optional[List[str]] = None,
+        path: Optional[str] = None,
+        max_bytes: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        source_node_id: Optional[int] = None,
+        taint: Optional[Taint] = None,
+        timeout_s: Optional[float] = None,
+    ) -> ChannelResult:
+        if not self.is_connected():
+            raise ConnectionError("Not connected to ai2pcd; call connect() first.")
+        self._req_id += 1
+        req_id = self._req_id
+        msg = ChannelCmd(
+            req_id=req_id,
+            kind=kind,
+            program=program,
+            args=list(args or []),
+            path=path,
+            max_bytes=max_bytes,
+            timeout_ms=timeout_ms,
+            source_node_id=source_node_id,
+            taint=taint,
+        )
+        self._transport.send_frame(encode_message(msg, codec=self.codec))
+        deadline = time.monotonic() + (self.timeout_s if timeout_s is None else timeout_s)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Timed out waiting for CHANNEL_RESULT")
+            incoming = self.next_message(timeout_s=left)
+            if isinstance(incoming, ChannelResult) and incoming.req_id == req_id:
+                return incoming
 
     def focus(
         self,
@@ -272,6 +430,10 @@ class Ai2pcClient:
         text: Optional[str] = None,
         delta_y: Optional[int] = None,
         vk: Optional[int] = None,
+        key_code: Optional[str] = None,
+        hid_usage: Optional[int] = None,
+        modifiers: Optional[int] = None,
+        to_target_id: Optional[int] = None,
         label: Optional[str] = None,
         action_result: Optional[str] = None,
         expected_seq: Optional[int] = None,
@@ -291,6 +453,10 @@ class Ai2pcClient:
             text=text,
             delta_y=delta_y,
             vk=vk,
+            key_code=key_code,
+            hid_usage=hid_usage,
+            modifiers=modifiers,
+            to_target_id=to_target_id,
             label=label,
             action_result=action_result,
             expected_seq=expected_seq,
@@ -470,6 +636,10 @@ class AsyncAi2pcClient:
         text: Optional[str] = None,
         delta_y: Optional[int] = None,
         vk: Optional[int] = None,
+        key_code: Optional[str] = None,
+        hid_usage: Optional[int] = None,
+        modifiers: Optional[int] = None,
+        to_target_id: Optional[int] = None,
         label: Optional[str] = None,
         action_result: Optional[str] = None,
         expected_seq: Optional[int] = None,
@@ -489,6 +659,10 @@ class AsyncAi2pcClient:
             text=text,
             delta_y=delta_y,
             vk=vk,
+            key_code=key_code,
+            hid_usage=hid_usage,
+            modifiers=modifiers,
+            to_target_id=to_target_id,
             label=label,
             action_result=action_result,
             expected_seq=expected_seq,

@@ -141,6 +141,10 @@ fn test_ipc_pre_handshake_isolation_and_binary_default() {
             expected_dhash: None,
             humanize: None,
             verify_ms: None,
+            key_code: None,
+            hid_usage: None,
+            modifiers: None,
+            to_target_id: None,
         },
     )
     .unwrap();
@@ -207,6 +211,10 @@ fn test_ipc_pre_handshake_isolation_and_binary_default() {
             expected_dhash: None,
             humanize: None,
             verify_ms: None,
+            key_code: None,
+            hid_usage: None,
+            modifiers: None,
+            to_target_id: None,
         },
     )
     .unwrap();
@@ -307,6 +315,10 @@ fn test_ipc_plan_mode_json_codec_and_seq_dhash_checks() {
             expected_dhash: Some(0x0123_4567_89ab_cdef),
             humanize: Some(false),
             verify_ms: None,
+            key_code: None,
+            hid_usage: None,
+            modifiers: None,
+            to_target_id: None,
         },
     )
     .unwrap();
@@ -341,6 +353,10 @@ fn test_ipc_plan_mode_json_codec_and_seq_dhash_checks() {
             expected_dhash: Some(0x0123_4567_89ab_cdef),
             humanize: None,
             verify_ms: None,
+            key_code: None,
+            hid_usage: None,
+            modifiers: None,
+            to_target_id: None,
         },
     )
     .unwrap();
@@ -464,6 +480,10 @@ fn test_ipc_auth_assist_act_gating_and_action_verified() {
                 expected_dhash: None,
                 humanize: None,
                 verify_ms: None,
+                key_code: None,
+                hid_usage: None,
+                modifiers: None,
+                to_target_id: None,
             },
         )
         .unwrap();
@@ -492,6 +512,10 @@ fn test_ipc_auth_assist_act_gating_and_action_verified() {
                 expected_dhash: None,
                 humanize: None,
                 verify_ms: None,
+                key_code: None,
+                hid_usage: None,
+                modifiers: None,
+                to_target_id: None,
             },
         )
         .unwrap();
@@ -540,6 +564,10 @@ fn test_ipc_auth_assist_act_gating_and_action_verified() {
                 expected_dhash: Some(0x0123_4567_89ab_cdef),
                 humanize: None,
                 verify_ms: Some(40),
+                key_code: None,
+                hid_usage: None,
+                modifiers: None,
+                to_target_id: None,
             },
         )
         .unwrap();
@@ -580,6 +608,232 @@ fn test_ipc_auth_assist_act_gating_and_action_verified() {
                 assert!(error.is_none());
             }
             other => panic!("expected ActionVerified, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_ipc_phase1b_batch_crop_taint_and_channels() {
+    let port = "127.0.0.1:4314";
+    let pipe = r"\\.\pipe\AI2PC_TEST_PIPE_P1B";
+
+    let bus = Arc::new(IoBus::new());
+    bus.update_scene(sample_scene(10));
+
+    let server = IpcServer::with_security(
+        pipe,
+        Some(port),
+        SecurityConfig {
+            allow_control: false,
+            auth_token: Some("tok-p1b-0123456789".into()),
+        },
+    );
+    server.start(Arc::clone(&bus));
+    thread::sleep(Duration::from_millis(120));
+
+    // 1. PLAN mode: ActionBatch simulates cleanly, stops on dhash drift, ChannelCmd simulates.
+    {
+        let mut c = TcpStream::connect(port).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_bin(
+            &mut c,
+            &IpcMessage::Handshake {
+                protocol: PROTOCOL_VERSION.into(),
+                capabilities: vec!["exec.read".into(), "fs.read".into()],
+                mode: CapabilityMode::Plan,
+                token: None,
+                codec: Some("binary".into()),
+            },
+        )
+        .unwrap();
+        let _ = recv_any(&mut c).unwrap();
+
+        // Batch stops at step 1 on dhash mismatch
+        send_bin(
+            &mut c,
+            &IpcMessage::ActionBatch {
+                req_id: 50,
+                stop_on_error: false,
+                stop_on_dhash_drift: true,
+                expected_seq: Some(10),
+                steps: vec![
+                    ai2pc_protocol::ipc::ActionStep {
+                        action: "CLICK".into(),
+                        target_id: 10,
+                        text: None,
+                        delta_y: None,
+                        vk: None,
+                        label: None,
+                        action_result: None,
+                        expected_seq: Some(10),
+                        expected_dhash: Some(0x0123_4567_89ab_cdef),
+                        humanize: Some(false),
+                        verify_ms: None,
+                        key_code: None,
+                        hid_usage: None,
+                        modifiers: None,
+                        to_target_id: None,
+                        wait_until: None,
+                        wait_timeout_ms: None,
+                    },
+                    ai2pc_protocol::ipc::ActionStep {
+                        action: "CLICK".into(),
+                        target_id: 10,
+                        text: None,
+                        delta_y: None,
+                        vk: None,
+                        label: None,
+                        action_result: None,
+                        expected_seq: Some(10),
+                        expected_dhash: Some(0xffff_ffff_ffff_ffff),
+                        humanize: Some(false),
+                        verify_ms: None,
+                        key_code: None,
+                        hid_usage: None,
+                        modifiers: None,
+                        to_target_id: None,
+                        wait_until: None,
+                        wait_timeout_ms: None,
+                    },
+                    ai2pc_protocol::ipc::ActionStep {
+                        action: "CLICK".into(),
+                        target_id: 10,
+                        text: None,
+                        delta_y: None,
+                        vk: None,
+                        label: None,
+                        action_result: None,
+                        expected_seq: None,
+                        expected_dhash: None,
+                        humanize: None,
+                        verify_ms: None,
+                        key_code: None,
+                        hid_usage: None,
+                        modifiers: None,
+                        to_target_id: None,
+                        wait_until: None,
+                        wait_timeout_ms: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let (_, batch_res) = recv_any(&mut c).unwrap();
+        match batch_res {
+            IpcMessage::ActionBatchResult {
+                req_id,
+                ok,
+                completed,
+                simulated,
+                results,
+                error,
+            } => {
+                assert_eq!(req_id, 50);
+                assert!(!ok);
+                assert_eq!(completed, 1);
+                assert!(simulated);
+                assert_eq!(results.len(), 2, "must stop immediately on dhash drift");
+                assert!(error.unwrap_or_default().contains("ERR_DHASH_MISMATCH"));
+            }
+            other => panic!("expected ActionBatchResult, got {other:?}"),
+        }
+
+        // CropQuery on Secret-tainted node #20 is rejected outside ACT
+        send_bin(
+            &mut c,
+            &IpcMessage::CropQuery {
+                req_id: 51,
+                target_id: Some(20),
+                rect: None,
+                target_dpi: None,
+                expected_seq: Some(10),
+                format: ai2pc_protocol::ipc::CropFormat::Bgra8,
+            },
+        )
+        .unwrap();
+        let (_, crop_res) = recv_any(&mut c).unwrap();
+        match crop_res {
+            IpcMessage::CropResult {
+                req_id, ok, error, ..
+            } => {
+                assert_eq!(req_id, 51);
+                assert!(!ok);
+                assert!(error.unwrap_or_default().contains("ERR_TAINT_DENIED"));
+            }
+            other => panic!("expected CropResult, got {other:?}"),
+        }
+
+        // ChannelCmd exec.read in PLAN returns simulated=true
+        send_bin(
+            &mut c,
+            &IpcMessage::ChannelCmd {
+                req_id: 52,
+                kind: ai2pc_protocol::ipc::ChannelKind::ExecRead,
+                program: Some("git".into()),
+                args: vec!["status".into()],
+                path: None,
+                max_bytes: None,
+                timeout_ms: None,
+                source_node_id: Some(10),
+                taint: None,
+            },
+        )
+        .unwrap();
+        let (_, ch_res) = recv_any(&mut c).unwrap();
+        match ch_res {
+            IpcMessage::ChannelResult {
+                req_id,
+                ok,
+                simulated,
+                ..
+            } => {
+                assert_eq!(req_id, 52);
+                assert!(ok);
+                assert!(simulated);
+            }
+            other => panic!("expected ChannelResult, got {other:?}"),
+        }
+    }
+
+    // 2. OBSERVE mode rejects ActionBatch and ChannelCmd.
+    {
+        let mut c = TcpStream::connect(port).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        send_bin(
+            &mut c,
+            &IpcMessage::Handshake {
+                protocol: PROTOCOL_VERSION.into(),
+                capabilities: vec!["exec.read".into(), "fs.read".into()],
+                mode: CapabilityMode::Observe,
+                token: None,
+                codec: Some("binary".into()),
+            },
+        )
+        .unwrap();
+        let _ = recv_any(&mut c).unwrap();
+
+        send_bin(
+            &mut c,
+            &IpcMessage::ChannelCmd {
+                req_id: 60,
+                kind: ai2pc_protocol::ipc::ChannelKind::FsRead,
+                program: None,
+                args: vec![],
+                path: Some("README.md".into()),
+                max_bytes: None,
+                timeout_ms: None,
+                source_node_id: None,
+                taint: None,
+            },
+        )
+        .unwrap();
+        let (_, ch_res) = recv_any(&mut c).unwrap();
+        match ch_res {
+            IpcMessage::ChannelResult { ok, error, .. } => {
+                assert!(!ok);
+                assert!(error.unwrap_or_default().contains("ERR_CAPABILITY_DENIED"));
+            }
+            other => panic!("expected ChannelResult, got {other:?}"),
         }
     }
 }

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod diff;
 pub mod ipc;
+pub mod keys;
 pub mod scene;
 pub mod wire;
 
@@ -42,6 +43,27 @@ pub struct Taint {
 
 impl Taint {
     pub const fn new(integrity: IntegrityLevel, confidentiality: ConfidentialityLevel) -> Self {
+        Self {
+            integrity,
+            confidentiality,
+        }
+    }
+
+    /// Monotonic lattice join: higher untrustedness and confidentiality always win.
+    pub const fn join(self, other: Self) -> Self {
+        let integrity = match (self.integrity, other.integrity) {
+            (IntegrityLevel::Trusted, IntegrityLevel::Trusted) => IntegrityLevel::Trusted,
+            _ => IntegrityLevel::Untrusted,
+        };
+        let confidentiality = match (self.confidentiality, other.confidentiality) {
+            (ConfidentialityLevel::Secret, _) | (_, ConfidentialityLevel::Secret) => {
+                ConfidentialityLevel::Secret
+            }
+            (ConfidentialityLevel::Internal, _) | (_, ConfidentialityLevel::Internal) => {
+                ConfidentialityLevel::Internal
+            }
+            _ => ConfidentialityLevel::Public,
+        };
         Self {
             integrity,
             confidentiality,

@@ -1,0 +1,15 @@
+{
+  "type": "CHANNEL_RESULT",
+  "req_id": 10,
+  "kind": "EXEC_READ",
+  "ok": true,
+  "simulated": true,
+  "exit_code": 0,
+  "stdout": [
+    111,
+    107,
+    10
+  ],
+  "stderr": [],
+  "truncated": false
+}

@@ -1,0 +1,36 @@
+{
+  "type": "ACTION_BATCH",
+  "req_id": 8,
+  "stop_on_error": true,
+  "stop_on_dhash_drift": true,
+  "expected_seq": 43,
+  "steps": [
+    {
+      "action": "HOTKEY",
+      "target_id": 16777217,
+      "expected_seq": 43,
+      "expected_dhash": 81985529216486895,
+      "humanize": false,
+      "key_code": "KeyS",
+      "hid_usage": 22,
+      "modifiers": 2,
+      "wait_until": {
+        "kind": "LABEL_CONTAINS",
+        "target_id": 16777217,
+        "text": "Saved"
+      },
+      "wait_timeout_ms": 500
+    },
+    {
+      "action": "DRAG",
+      "target_id": 16777217,
+      "humanize": true,
+      "to_target_id": 16777219,
+      "wait_until": {
+        "kind": "SEQ_CHANGED",
+        "min_seq": 44
+      },
+      "wait_timeout_ms": 300
+    }
+  ]
+}

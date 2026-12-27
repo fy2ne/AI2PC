@@ -5,19 +5,28 @@
  */
 
 import { Ai2pcProtocolError } from '../errors/Ai2pcError.js';
-import type {
-  CapabilityMode,
-  CodecKind,
-  IpcMessage,
-  ActionKind,
-  ActionMessage,
-  ActionResultMessage,
-  ActionVerifiedMessage,
-  HandshakeMessage,
-  HandshakeAckMessage,
-  HeartbeatMessage,
-  SnapshotMessage,
-  DiffMessage,
+import {
+  VALID_MODIFIERS,
+  type CapabilityMode,
+  type CodecKind,
+  type CropFormat,
+  type ChannelKind,
+  type WaitPredicate,
+  type ActionStep,
+  type BatchStepResult,
+  type IpcMessage,
+  type ActionKind,
+  type ActionMessage,
+  type ActionResultMessage,
+  type ActionVerifiedMessage,
+  type ActionBatchResultMessage,
+  type CropResultMessage,
+  type ChannelResultMessage,
+  type HandshakeMessage,
+  type HandshakeAckMessage,
+  type HeartbeatMessage,
+  type SnapshotMessage,
+  type DiffMessage,
 } from '../types/ipc.js';
 import type {
   Bounds,
@@ -62,6 +71,10 @@ export const MAX_STRING_POOL = 16_384;
 export const MAX_DECODED_BYTES = 32 * 1024 * 1024;
 export const MAX_MUTATIONS = 65_536;
 export const MAX_CAPABILITIES = 256;
+export const MAX_BATCH_STEPS = 64;
+export const MAX_CROP_BYTES = 4 * 1024 * 1024;
+export const MAX_CHANNEL_ARGS = 64;
+export const MAX_CHANNEL_OUTPUT_BYTES = 1024 * 1024;
 
 const KIND_HANDSHAKE = 1;
 const KIND_HANDSHAKE_ACK = 2;
@@ -71,6 +84,12 @@ const KIND_ACTION = 5;
 const KIND_ACTION_RESULT = 6;
 const KIND_ACTION_VERIFIED = 7;
 const KIND_HEARTBEAT = 8;
+const KIND_ACTION_BATCH = 9;
+const KIND_ACTION_BATCH_RESULT = 10;
+const KIND_CROP_QUERY = 11;
+const KIND_CROP_RESULT = 12;
+const KIND_CHANNEL_CMD = 13;
+const KIND_CHANNEL_RESULT = 14;
 
 const MUT_INSERT = 1;
 const MUT_REMOVE = 2;
@@ -78,9 +97,21 @@ const MUT_UPDATE = 3;
 const MUT_REPARENT = 4;
 const MUT_MOVE_BATCH = 5;
 
+const WAIT_NONE = 0;
+const WAIT_NODE_EXISTS = 1;
+const WAIT_NODE_GONE = 2;
+const WAIT_LABEL_CONTAINS = 3;
+const WAIT_VALUE_EQUALS = 4;
+const WAIT_SEQ_CHANGED = 5;
+const WAIT_DHASH_CHANGED = 6;
+
 const VALID_HANDSHAKE_FLAGS = 0b0000_0011;
 const VALID_DIFF_META_FLAGS = 0b0000_0011;
-const VALID_ACTION_FLAGS = (1 << 9) - 1;
+const VALID_ACTION_FLAGS = (1 << 13) - 1;
+const VALID_STEP_FLAGS = (1 << 15) - 1;
+const VALID_BATCH_FLAGS = 0b0000_0111;
+const VALID_CROP_QUERY_FLAGS = 0b0000_1111;
+const VALID_CHANNEL_CMD_FLAGS = 0b0011_1111;
 const VALID_STATE_BITS = (1 << 15) - 1;
 const NONE_STR_IDX = 0xffff_ffff;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -246,6 +277,104 @@ function u8ToMode(v: number): CapabilityMode {
     default:
       throw new Ai2pcProtocolError(`Invalid capability mode tag: ${String(v)}`);
   }
+}
+
+function cropFormatToU8(f: CropFormat): number {
+  return f === 'BGRA8' ? 0 : 1;
+}
+
+function u8ToCropFormat(v: number): CropFormat {
+  if (v === 0) return 'BGRA8';
+  if (v === 1) return 'RGBA8';
+  throw new Ai2pcProtocolError(`Invalid crop format tag: ${String(v)}`);
+}
+
+function channelKindToU8(k: ChannelKind): number {
+  if (k === 'EXEC_READ') return 0;
+  if (k === 'EXEC_WRITE') return 1;
+  return 2;
+}
+
+function u8ToChannelKind(v: number): ChannelKind {
+  if (v === 0) return 'EXEC_READ';
+  if (v === 1) return 'EXEC_WRITE';
+  if (v === 2) return 'FS_READ';
+  throw new Ai2pcProtocolError(`Invalid channel kind tag: ${String(v)}`);
+}
+
+function putWaitPredicate(w: WireWriter, pred: WaitPredicate): void {
+  switch (pred.kind) {
+    case 'NONE':
+      w.putU8(WAIT_NONE);
+      break;
+    case 'NODE_EXISTS':
+      w.putU8(WAIT_NODE_EXISTS);
+      w.putU32(pred.target_id);
+      break;
+    case 'NODE_GONE':
+      w.putU8(WAIT_NODE_GONE);
+      w.putU32(pred.target_id);
+      break;
+    case 'LABEL_CONTAINS':
+      w.putU8(WAIT_LABEL_CONTAINS);
+      w.putU32(pred.target_id);
+      w.putStr(pred.text);
+      break;
+    case 'VALUE_EQUALS':
+      w.putU8(WAIT_VALUE_EQUALS);
+      w.putU32(pred.target_id);
+      w.putStr(pred.text);
+      break;
+    case 'SEQ_CHANGED':
+      w.putU8(WAIT_SEQ_CHANGED);
+      w.putU64(pred.min_seq);
+      break;
+    case 'DHASH_CHANGED':
+      w.putU8(WAIT_DHASH_CHANGED);
+      w.putU32(pred.target_id);
+      w.putU64(pred.prev_dhash);
+      break;
+  }
+}
+
+function putActionStep(w: WireWriter, s: ActionStep): void {
+  if (s.modifiers !== undefined && (s.modifiers & ~VALID_MODIFIERS) !== 0) {
+    throw new Ai2pcProtocolError('Unknown modifier flag bits');
+  }
+  w.putStr(s.action);
+  w.putU32(s.target_id);
+  let flags = 0;
+  if (s.text !== undefined) flags |= 1 << 0;
+  if (s.delta_y !== undefined) flags |= 1 << 1;
+  if (s.vk !== undefined) flags |= 1 << 2;
+  if (s.label !== undefined) flags |= 1 << 3;
+  if (s.action_result !== undefined) flags |= 1 << 4;
+  if (s.expected_seq !== undefined) flags |= 1 << 5;
+  if (s.expected_dhash !== undefined) flags |= 1 << 6;
+  if (s.humanize !== undefined) flags |= 1 << 7;
+  if (s.verify_ms !== undefined) flags |= 1 << 8;
+  if (s.key_code !== undefined) flags |= 1 << 9;
+  if (s.hid_usage !== undefined) flags |= 1 << 10;
+  if (s.modifiers !== undefined) flags |= 1 << 11;
+  if (s.to_target_id !== undefined) flags |= 1 << 12;
+  if (s.wait_until !== undefined) flags |= 1 << 13;
+  if (s.wait_timeout_ms !== undefined) flags |= 1 << 14;
+  w.putU16(flags);
+  if (s.text !== undefined) w.putStr(s.text);
+  if (s.delta_y !== undefined) w.putI32(s.delta_y);
+  if (s.vk !== undefined) w.putU16(s.vk);
+  if (s.label !== undefined) w.putStr(s.label);
+  if (s.action_result !== undefined) w.putStr(s.action_result);
+  if (s.expected_seq !== undefined) w.putU64(s.expected_seq);
+  if (s.expected_dhash !== undefined) w.putU64(s.expected_dhash);
+  if (s.humanize !== undefined) w.putU8(s.humanize ? 1 : 0);
+  if (s.verify_ms !== undefined) w.putU16(s.verify_ms);
+  if (s.key_code !== undefined) w.putStr(s.key_code);
+  if (s.hid_usage !== undefined) w.putU16(s.hid_usage);
+  if (s.modifiers !== undefined) w.putU8(s.modifiers);
+  if (s.to_target_id !== undefined) w.putU32(s.to_target_id);
+  if (s.wait_until !== undefined) putWaitPredicate(w, s.wait_until);
+  if (s.wait_timeout_ms !== undefined) w.putU16(s.wait_timeout_ms);
 }
 
 function integrityToU8(v: IntegrityLevel): number {
@@ -609,6 +738,9 @@ export function encodeIpcBinary(msg: IpcMessage): Buffer {
       break;
     }
     case 'ACTION': {
+      if (msg.modifiers !== undefined && (msg.modifiers & ~VALID_MODIFIERS) !== 0) {
+        throw new Ai2pcProtocolError('Unknown modifier flag bits');
+      }
       w.putU8(KIND_ACTION);
       w.putU16(0);
       w.putU64(msg.req_id ?? 0);
@@ -624,6 +756,10 @@ export function encodeIpcBinary(msg: IpcMessage): Buffer {
       if (msg.expected_dhash !== undefined) flags |= 1 << 6;
       if (msg.humanize !== undefined) flags |= 1 << 7;
       if (msg.verify_ms !== undefined) flags |= 1 << 8;
+      if (msg.key_code !== undefined) flags |= 1 << 9;
+      if (msg.hid_usage !== undefined) flags |= 1 << 10;
+      if (msg.modifiers !== undefined) flags |= 1 << 11;
+      if (msg.to_target_id !== undefined) flags |= 1 << 12;
       w.putU16(flags);
       if (msg.text !== undefined) w.putStr(msg.text);
       if (msg.delta_y !== undefined) w.putI32(msg.delta_y);
@@ -634,6 +770,160 @@ export function encodeIpcBinary(msg: IpcMessage): Buffer {
       if (msg.expected_dhash !== undefined) w.putU64(msg.expected_dhash);
       if (msg.humanize !== undefined) w.putU8(msg.humanize ? 1 : 0);
       if (msg.verify_ms !== undefined) w.putU16(msg.verify_ms);
+      if (msg.key_code !== undefined) w.putStr(msg.key_code);
+      if (msg.hid_usage !== undefined) w.putU16(msg.hid_usage);
+      if (msg.modifiers !== undefined) w.putU8(msg.modifiers);
+      if (msg.to_target_id !== undefined) w.putU32(msg.to_target_id);
+      break;
+    }
+    case 'ACTION_BATCH': {
+      if (msg.steps.length === 0 || msg.steps.length > MAX_BATCH_STEPS) {
+        throw new Ai2pcProtocolError('Batch steps must be in 1..=MAX_BATCH_STEPS');
+      }
+      w.putU8(KIND_ACTION_BATCH);
+      w.putU16(0);
+      w.putU64(msg.req_id ?? 0);
+      let flags = 0;
+      if (msg.stop_on_error !== false) flags |= 1 << 0;
+      if (msg.stop_on_dhash_drift !== false) flags |= 1 << 1;
+      if (msg.expected_seq !== undefined) flags |= 1 << 2;
+      w.putU8(flags);
+      if (msg.expected_seq !== undefined) w.putU64(msg.expected_seq);
+      w.putU8(msg.steps.length);
+      for (const s of msg.steps) putActionStep(w, s);
+      break;
+    }
+    case 'ACTION_BATCH_RESULT': {
+      if (msg.results.length > MAX_BATCH_STEPS) {
+        throw new Ai2pcProtocolError('Batch results exceed MAX_BATCH_STEPS');
+      }
+      w.putU8(KIND_ACTION_BATCH_RESULT);
+      w.putU16(0);
+      w.putU64(msg.req_id);
+      w.putU8(msg.ok ? 1 : 0);
+      w.putU16(msg.completed);
+      w.putU8(msg.simulated ? 1 : 0);
+      w.putU8(msg.results.length);
+      for (const r of msg.results) {
+        w.putU16(r.index);
+        w.putStr(r.action);
+        w.putU32(r.target_id);
+        w.putStr(r.route);
+        w.putU8(r.ok ? 1 : 0);
+        w.putU8(r.simulated ? 1 : 0);
+        w.putOptStr(r.error);
+      }
+      w.putOptStr(msg.error);
+      break;
+    }
+    case 'CROP_QUERY': {
+      if (
+        msg.target_dpi !== undefined &&
+        (!Number.isFinite(msg.target_dpi) || msg.target_dpi <= 0 || msg.target_dpi > 4)
+      ) {
+        throw new Ai2pcProtocolError('Invalid crop target_dpi');
+      }
+      w.putU8(KIND_CROP_QUERY);
+      w.putU16(0);
+      w.putU64(msg.req_id ?? 0);
+      let flags = 0;
+      if (msg.target_id !== undefined) flags |= 1 << 0;
+      if (msg.rect !== undefined) flags |= 1 << 1;
+      if (msg.target_dpi !== undefined) flags |= 1 << 2;
+      if (msg.expected_seq !== undefined) flags |= 1 << 3;
+      w.putU8(flags);
+      if (msg.target_id !== undefined) w.putU32(msg.target_id);
+      if (msg.rect !== undefined) {
+        w.putI32(msg.rect[0]);
+        w.putI32(msg.rect[1]);
+        w.putI32(msg.rect[2]);
+        w.putI32(msg.rect[3]);
+      }
+      if (msg.target_dpi !== undefined) w.putF32(msg.target_dpi);
+      if (msg.expected_seq !== undefined) w.putU64(msg.expected_seq);
+      w.putU8(cropFormatToU8(msg.format ?? 'BGRA8'));
+      break;
+    }
+    case 'CROP_RESULT': {
+      if (msg.pixels.length > MAX_CROP_BYTES) {
+        throw new Ai2pcProtocolError('Crop pixels exceed MAX_CROP_BYTES');
+      }
+      if (msg.ok) {
+        if (msg.pixels.length !== msg.width * msg.height * 4) {
+          throw new Ai2pcProtocolError('Crop pixels length does not match width*height*4');
+        }
+      } else if (msg.pixels.length !== 0) {
+        throw new Ai2pcProtocolError('Failed crop must have empty pixels');
+      }
+      w.putU8(KIND_CROP_RESULT);
+      w.putU16(0);
+      w.putU64(msg.req_id);
+      w.putU8(msg.ok ? 1 : 0);
+      w.putU64(msg.seq);
+      w.putI32(msg.rect[0]);
+      w.putI32(msg.rect[1]);
+      w.putI32(msg.rect[2]);
+      w.putI32(msg.rect[3]);
+      w.putU32(msg.width);
+      w.putU32(msg.height);
+      w.putU8(cropFormatToU8(msg.format));
+      w.putU8(msg.zero_copy ? 1 : 0);
+      w.putU32(msg.pixels.length);
+      w.putBytes(Uint8Array.from(msg.pixels));
+      w.putOptStr(msg.error);
+      break;
+    }
+    case 'CHANNEL_CMD': {
+      if (msg.args.length > MAX_CHANNEL_ARGS) {
+        throw new Ai2pcProtocolError('Channel args exceed MAX_CHANNEL_ARGS');
+      }
+      w.putU8(KIND_CHANNEL_CMD);
+      w.putU16(0);
+      w.putU64(msg.req_id ?? 0);
+      w.putU8(channelKindToU8(msg.kind));
+      let flags = 0;
+      if (msg.program !== undefined) flags |= 1 << 0;
+      if (msg.path !== undefined) flags |= 1 << 1;
+      if (msg.max_bytes !== undefined) flags |= 1 << 2;
+      if (msg.timeout_ms !== undefined) flags |= 1 << 3;
+      if (msg.source_node_id !== undefined) flags |= 1 << 4;
+      if (msg.taint !== undefined) flags |= 1 << 5;
+      w.putU8(flags);
+      if (msg.program !== undefined) w.putStr(msg.program);
+      w.putU32(msg.args.length);
+      for (const a of msg.args) w.putStr(a);
+      if (msg.path !== undefined) w.putStr(msg.path);
+      if (msg.max_bytes !== undefined) w.putU32(msg.max_bytes);
+      if (msg.timeout_ms !== undefined) w.putU16(msg.timeout_ms);
+      if (msg.source_node_id !== undefined) w.putU32(msg.source_node_id);
+      if (msg.taint !== undefined) w.putTaint(msg.taint);
+      break;
+    }
+    case 'CHANNEL_RESULT': {
+      if (
+        msg.stdout.length > MAX_CHANNEL_OUTPUT_BYTES ||
+        msg.stderr.length > MAX_CHANNEL_OUTPUT_BYTES
+      ) {
+        throw new Ai2pcProtocolError('Channel output exceeds MAX_CHANNEL_OUTPUT_BYTES');
+      }
+      w.putU8(KIND_CHANNEL_RESULT);
+      w.putU16(0);
+      w.putU64(msg.req_id);
+      w.putU8(channelKindToU8(msg.kind));
+      w.putU8(msg.ok ? 1 : 0);
+      w.putU8(msg.simulated ? 1 : 0);
+      if (msg.exit_code !== undefined) {
+        w.putU8(1);
+        w.putI32(msg.exit_code);
+      } else {
+        w.putU8(0);
+      }
+      w.putU32(msg.stdout.length);
+      w.putBytes(Uint8Array.from(msg.stdout));
+      w.putU32(msg.stderr.length);
+      w.putBytes(Uint8Array.from(msg.stderr));
+      w.putU8(msg.truncated ? 1 : 0);
+      w.putOptStr(msg.error);
       break;
     }
     case 'ACTION_RESULT': {
@@ -965,6 +1255,81 @@ class WireReader {
     return rootNode as SceneNode;
   }
 
+  public getBytes(n: number): Buffer {
+    return this._take(n);
+  }
+
+  public getWaitPredicate(): WaitPredicate {
+    const tag = this.getU8();
+    switch (tag) {
+      case WAIT_NONE:
+        return { kind: 'NONE' };
+      case WAIT_NODE_EXISTS:
+        return { kind: 'NODE_EXISTS', target_id: this.getU32() };
+      case WAIT_NODE_GONE:
+        return { kind: 'NODE_GONE', target_id: this.getU32() };
+      case WAIT_LABEL_CONTAINS:
+        return { kind: 'LABEL_CONTAINS', target_id: this.getU32(), text: this.getStr() };
+      case WAIT_VALUE_EQUALS:
+        return { kind: 'VALUE_EQUALS', target_id: this.getU32(), text: this.getStr() };
+      case WAIT_SEQ_CHANGED:
+        return { kind: 'SEQ_CHANGED', min_seq: this.getU64Number() };
+      case WAIT_DHASH_CHANGED:
+        return { kind: 'DHASH_CHANGED', target_id: this.getU32(), prev_dhash: this.getU64Lossless() };
+      default:
+        throw new Ai2pcProtocolError(`Invalid wait predicate tag: ${String(tag)}`);
+    }
+  }
+
+  public getActionStep(): ActionStep {
+    const action = this.getStr() as ActionKind;
+    const target_id = this.getU32();
+    const flags = this.getU16();
+    if ((flags & ~VALID_STEP_FLAGS) !== 0) {
+      throw new Ai2pcProtocolError('Unknown action step flag bits');
+    }
+    const text = flags & (1 << 0) ? this.getStr() : undefined;
+    const delta_y = flags & (1 << 1) ? this.getI32() : undefined;
+    const vk = flags & (1 << 2) ? this.getU16() : undefined;
+    const label = flags & (1 << 3) ? this.getStr() : undefined;
+    const action_result = flags & (1 << 4) ? this.getStr() : undefined;
+    const expected_seq = flags & (1 << 5) ? this.getU64Number() : undefined;
+    const expected_dhash = flags & (1 << 6) ? this.getU64Lossless() : undefined;
+    const humanize = flags & (1 << 7) ? this.getBool() : undefined;
+    const verify_ms = flags & (1 << 8) ? this.getU16() : undefined;
+    const key_code = flags & (1 << 9) ? this.getStr() : undefined;
+    const hid_usage = flags & (1 << 10) ? this.getU16() : undefined;
+    let modifiers: number | undefined;
+    if (flags & (1 << 11)) {
+      modifiers = this.getU8();
+      if ((modifiers & ~VALID_MODIFIERS) !== 0) {
+        throw new Ai2pcProtocolError('Unknown modifier flag bits');
+      }
+    }
+    const to_target_id = flags & (1 << 12) ? this.getU32() : undefined;
+    const wait_until = flags & (1 << 13) ? this.getWaitPredicate() : undefined;
+    const wait_timeout_ms = flags & (1 << 14) ? this.getU16() : undefined;
+    return {
+      action,
+      target_id,
+      ...(text !== undefined ? { text } : {}),
+      ...(delta_y !== undefined ? { delta_y } : {}),
+      ...(vk !== undefined ? { vk } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(action_result !== undefined ? { action_result } : {}),
+      ...(expected_seq !== undefined ? { expected_seq } : {}),
+      ...(expected_dhash !== undefined ? { expected_dhash } : {}),
+      ...(humanize !== undefined ? { humanize } : {}),
+      ...(verify_ms !== undefined ? { verify_ms } : {}),
+      ...(key_code !== undefined ? { key_code } : {}),
+      ...(hid_usage !== undefined ? { hid_usage } : {}),
+      ...(modifiers !== undefined ? { modifiers } : {}),
+      ...(to_target_id !== undefined ? { to_target_id } : {}),
+      ...(wait_until !== undefined ? { wait_until } : {}),
+      ...(wait_timeout_ms !== undefined ? { wait_timeout_ms } : {}),
+    };
+  }
+
   public getPatch(): NodePatch {
     const mask = this.getU32();
     if ((mask & ~VALID_DIRTY_MASK) !== 0) {
@@ -1225,6 +1590,16 @@ export function decodeIpcBinary(raw: Buffer | Uint8Array): IpcMessage {
       const expected_dhash = flags & (1 << 6) ? r.getU64Lossless() : undefined;
       const humanize = flags & (1 << 7) ? r.getBool() : undefined;
       const verify_ms = flags & (1 << 8) ? r.getU16() : undefined;
+      const key_code = flags & (1 << 9) ? r.getStr() : undefined;
+      const hid_usage = flags & (1 << 10) ? r.getU16() : undefined;
+      let modifiers: number | undefined;
+      if (flags & (1 << 11)) {
+        modifiers = r.getU8();
+        if ((modifiers & ~VALID_MODIFIERS) !== 0) {
+          throw new Ai2pcProtocolError('Unknown modifier flag bits');
+        }
+      }
+      const to_target_id = flags & (1 << 12) ? r.getU32() : undefined;
       const out: ActionMessage = {
         type: 'ACTION',
         req_id,
@@ -1239,6 +1614,215 @@ export function decodeIpcBinary(raw: Buffer | Uint8Array): IpcMessage {
         ...(expected_dhash !== undefined ? { expected_dhash } : {}),
         ...(humanize !== undefined ? { humanize } : {}),
         ...(verify_ms !== undefined ? { verify_ms } : {}),
+        ...(key_code !== undefined ? { key_code } : {}),
+        ...(hid_usage !== undefined ? { hid_usage } : {}),
+        ...(modifiers !== undefined ? { modifiers } : {}),
+        ...(to_target_id !== undefined ? { to_target_id } : {}),
+      };
+      msg = out;
+      break;
+    }
+    case KIND_ACTION_BATCH: {
+      const req_id = r.getU64Number();
+      const flags = r.getU8();
+      if ((flags & ~VALID_BATCH_FLAGS) !== 0) {
+        throw new Ai2pcProtocolError('Unknown batch flag bits');
+      }
+      const stop_on_error = (flags & (1 << 0)) !== 0;
+      const stop_on_dhash_drift = (flags & (1 << 1)) !== 0;
+      const expected_seq = flags & (1 << 2) ? r.getU64Number() : undefined;
+      const count = r.getU8();
+      if (count === 0 || count > MAX_BATCH_STEPS) {
+        throw new Ai2pcProtocolError('Batch steps must be in 1..=MAX_BATCH_STEPS');
+      }
+      const steps: ActionStep[] = [];
+      for (let i = 0; i < count; i++) steps.push(r.getActionStep());
+      msg = {
+        type: 'ACTION_BATCH',
+        req_id,
+        stop_on_error,
+        stop_on_dhash_drift,
+        ...(expected_seq !== undefined ? { expected_seq } : {}),
+        steps,
+      };
+      break;
+    }
+    case KIND_ACTION_BATCH_RESULT: {
+      const req_id = r.getU64Number();
+      const ok = r.getBool();
+      const completed = r.getU16();
+      const simulated = r.getBool();
+      const count = r.getU8();
+      if (count > MAX_BATCH_STEPS) {
+        throw new Ai2pcProtocolError('Batch results exceed MAX_BATCH_STEPS');
+      }
+      const results: BatchStepResult[] = [];
+      for (let i = 0; i < count; i++) {
+        const index = r.getU16();
+        const action = r.getStr() as ActionKind;
+        const target_id = r.getU32();
+        const route = r.getStr();
+        const stepOk = r.getBool();
+        const stepSim = r.getBool();
+        const stepErr = r.getOptStr();
+        results.push({
+          index,
+          action,
+          target_id,
+          route,
+          ok: stepOk,
+          simulated: stepSim,
+          ...(stepErr !== undefined ? { error: stepErr } : {}),
+        });
+      }
+      const error = r.getOptStr();
+      const out: ActionBatchResultMessage = {
+        type: 'ACTION_BATCH_RESULT',
+        req_id,
+        ok,
+        completed,
+        simulated,
+        results,
+        ...(error !== undefined ? { error } : {}),
+      };
+      msg = out;
+      break;
+    }
+    case KIND_CROP_QUERY: {
+      const req_id = r.getU64Number();
+      const flags = r.getU8();
+      if ((flags & ~VALID_CROP_QUERY_FLAGS) !== 0) {
+        throw new Ai2pcProtocolError('Unknown crop query flag bits');
+      }
+      const target_id = flags & (1 << 0) ? r.getU32() : undefined;
+      const rect: Bounds | undefined =
+        flags & (1 << 1) ? [r.getI32(), r.getI32(), r.getI32(), r.getI32()] : undefined;
+      let target_dpi: number | undefined;
+      if (flags & (1 << 2)) {
+        target_dpi = r.getF32();
+        if (!Number.isFinite(target_dpi) || target_dpi <= 0 || target_dpi > 4) {
+          throw new Ai2pcProtocolError('Invalid crop target_dpi');
+        }
+      }
+      const expected_seq = flags & (1 << 3) ? r.getU64Number() : undefined;
+      const format = u8ToCropFormat(r.getU8());
+      msg = {
+        type: 'CROP_QUERY',
+        req_id,
+        ...(target_id !== undefined ? { target_id } : {}),
+        ...(rect !== undefined ? { rect } : {}),
+        ...(target_dpi !== undefined ? { target_dpi } : {}),
+        ...(expected_seq !== undefined ? { expected_seq } : {}),
+        format,
+      };
+      break;
+    }
+    case KIND_CROP_RESULT: {
+      const req_id = r.getU64Number();
+      const ok = r.getBool();
+      const seq = r.getU64Number();
+      const rect: Bounds = [r.getI32(), r.getI32(), r.getI32(), r.getI32()];
+      const width = r.getU32();
+      const height = r.getU32();
+      const format = u8ToCropFormat(r.getU8());
+      const zero_copy = r.getBool();
+      const pxLen = r.getU32();
+      if (pxLen > MAX_CROP_BYTES) {
+        throw new Ai2pcProtocolError('Crop pixels exceed MAX_CROP_BYTES');
+      }
+      if (ok) {
+        if (pxLen !== width * height * 4) {
+          throw new Ai2pcProtocolError('Crop pixels length does not match width*height*4');
+        }
+      } else if (pxLen !== 0) {
+        throw new Ai2pcProtocolError('Failed crop must have empty pixels');
+      }
+      r.accountBytes(pxLen);
+      const pixels = Array.from(r.getBytes(pxLen));
+      const error = r.getOptStr();
+      const out: CropResultMessage = {
+        type: 'CROP_RESULT',
+        req_id,
+        ok,
+        seq,
+        rect,
+        width,
+        height,
+        format,
+        zero_copy,
+        pixels,
+        ...(error !== undefined ? { error } : {}),
+      };
+      msg = out;
+      break;
+    }
+    case KIND_CHANNEL_CMD: {
+      const req_id = r.getU64Number();
+      const kind = u8ToChannelKind(r.getU8());
+      const flags = r.getU8();
+      if ((flags & ~VALID_CHANNEL_CMD_FLAGS) !== 0) {
+        throw new Ai2pcProtocolError('Unknown channel cmd flag bits');
+      }
+      const program = flags & (1 << 0) ? r.getStr() : undefined;
+      const argCount = r.getU32();
+      if (argCount > MAX_CHANNEL_ARGS) {
+        throw new Ai2pcProtocolError('Channel args exceed MAX_CHANNEL_ARGS');
+      }
+      const args: string[] = [];
+      for (let i = 0; i < argCount; i++) args.push(r.getStr());
+      const path = flags & (1 << 1) ? r.getStr() : undefined;
+      const max_bytes = flags & (1 << 2) ? r.getU32() : undefined;
+      const timeout_ms = flags & (1 << 3) ? r.getU16() : undefined;
+      const source_node_id = flags & (1 << 4) ? r.getU32() : undefined;
+      const taint = flags & (1 << 5) ? r.getTaint() : undefined;
+      msg = {
+        type: 'CHANNEL_CMD',
+        req_id,
+        kind,
+        ...(program !== undefined ? { program } : {}),
+        args,
+        ...(path !== undefined ? { path } : {}),
+        ...(max_bytes !== undefined ? { max_bytes } : {}),
+        ...(timeout_ms !== undefined ? { timeout_ms } : {}),
+        ...(source_node_id !== undefined ? { source_node_id } : {}),
+        ...(taint !== undefined ? { taint } : {}),
+      };
+      break;
+    }
+    case KIND_CHANNEL_RESULT: {
+      const req_id = r.getU64Number();
+      const kind = u8ToChannelKind(r.getU8());
+      const ok = r.getBool();
+      const simulated = r.getBool();
+      const ecTag = r.getU8();
+      let exit_code: number | undefined;
+      if (ecTag === 1) exit_code = r.getI32();
+      else if (ecTag !== 0) throw new Ai2pcProtocolError(`Invalid exit_code tag: ${String(ecTag)}`);
+      const outLen = r.getU32();
+      if (outLen > MAX_CHANNEL_OUTPUT_BYTES) {
+        throw new Ai2pcProtocolError('Channel stdout exceeds MAX_CHANNEL_OUTPUT_BYTES');
+      }
+      r.accountBytes(outLen);
+      const stdout = Array.from(r.getBytes(outLen));
+      const errLen = r.getU32();
+      if (errLen > MAX_CHANNEL_OUTPUT_BYTES) {
+        throw new Ai2pcProtocolError('Channel stderr exceeds MAX_CHANNEL_OUTPUT_BYTES');
+      }
+      r.accountBytes(errLen);
+      const stderr = Array.from(r.getBytes(errLen));
+      const truncated = r.getBool();
+      const error = r.getOptStr();
+      const out: ChannelResultMessage = {
+        type: 'CHANNEL_RESULT',
+        req_id,
+        kind,
+        ok,
+        simulated,
+        ...(exit_code !== undefined ? { exit_code } : {}),
+        stdout,
+        stderr,
+        truncated,
+        ...(error !== undefined ? { error } : {}),
       };
       msg = out;
       break;

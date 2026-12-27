@@ -1,0 +1,25 @@
+{
+  "type": "ACTION_BATCH_RESULT",
+  "req_id": 8,
+  "ok": true,
+  "completed": 2,
+  "simulated": true,
+  "results": [
+    {
+      "index": 0,
+      "action": "HOTKEY",
+      "target_id": 16777217,
+      "route": "DIRECT",
+      "ok": true,
+      "simulated": true
+    },
+    {
+      "index": 1,
+      "action": "DRAG",
+      "target_id": 16777217,
+      "route": "DIRECT",
+      "ok": true,
+      "simulated": true
+    }
+  ]
+}

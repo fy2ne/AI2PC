@@ -71,6 +71,46 @@ export class AgentContext {
     return this._dispatch('KEY', targetId, { vk }, options);
   }
 
+  public async keyCode(
+    targetId: number,
+    keyCode: string,
+    modifiers = 0,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('KEY', targetId, { key_code: keyCode, modifiers }, options);
+  }
+
+  public async hotkey(
+    targetId: number,
+    keyCode: string,
+    modifiers: number,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('HOTKEY', targetId, { key_code: keyCode, modifiers }, options);
+  }
+
+  public async doubleClick(
+    targetId: number,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('DOUBLE_CLICK', targetId, {}, options);
+  }
+
+  public async rightClick(
+    targetId: number,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('RIGHT_CLICK', targetId, {}, options);
+  }
+
+  public async drag(
+    targetId: number,
+    toTargetId: number,
+    options?: ActionOptions,
+  ): Promise<ActionResultMessage> {
+    return this._dispatch('DRAG', targetId, { to_target_id: toTargetId }, options);
+  }
+
   public async focus(targetId: number, options?: ActionOptions): Promise<ActionResultMessage> {
     return this._dispatch('FOCUS', targetId, {}, options);
   }
@@ -91,7 +131,17 @@ export class AgentContext {
   private _dispatch(
     action: ActionKind,
     targetId: number,
-    extra: { text?: string; delta_y?: number; vk?: number; label?: string; action_result?: string } = {},
+    extra: {
+      text?: string;
+      delta_y?: number;
+      vk?: number;
+      key_code?: string;
+      hid_usage?: number;
+      modifiers?: number;
+      to_target_id?: number;
+      label?: string;
+      action_result?: string;
+    } = {},
     options?: ActionOptions,
   ): Promise<ActionResultMessage> {
     const run = (): Promise<ActionResultMessage> =>
@@ -107,7 +157,17 @@ export class AgentContext {
   private async _sendAndWait(
     action: ActionKind,
     targetId: number,
-    extra: { text?: string; delta_y?: number; vk?: number; label?: string; action_result?: string } = {},
+    extra: {
+      text?: string;
+      delta_y?: number;
+      vk?: number;
+      key_code?: string;
+      hid_usage?: number;
+      modifiers?: number;
+      to_target_id?: number;
+      label?: string;
+      action_result?: string;
+    } = {},
     options?: ActionOptions,
   ): Promise<ActionResultMessage> {
     const reqId = this._nextReqId();

@@ -2,7 +2,9 @@ use std::fs;
 use std::path::Path;
 
 use ai2pc_protocol::diff::{DiffFrame, Mutation, NodePatch};
-use ai2pc_protocol::ipc::{CapabilityMode, IpcMessage};
+use ai2pc_protocol::ipc::{
+    ActionStep, BatchStepResult, CapabilityMode, ChannelKind, CropFormat, IpcMessage, WaitPredicate,
+};
 use ai2pc_protocol::wire::{decode_ipc_binary, encode_ipc_binary};
 use ai2pc_protocol::{
     ConfidentialityLevel, IntegrityLevel, NodeType, SceneGraph, SceneNode, Taint, Viewport,
@@ -141,6 +143,10 @@ fn build_fixtures() -> Vec<(&'static str, IpcMessage)> {
                 expected_dhash: Some(0x0123_4567_89ab_cdef),
                 humanize: Some(true),
                 verify_ms: Some(120),
+                key_code: None,
+                hid_usage: None,
+                modifiers: None,
+                to_target_id: None,
             },
         ),
         (
@@ -173,6 +179,148 @@ fn build_fixtures() -> Vec<(&'static str, IpcMessage)> {
             IpcMessage::Heartbeat {
                 seq: 45,
                 timestamp_us: 1_700_000_050_000,
+            },
+        ),
+        (
+            "action_batch",
+            IpcMessage::ActionBatch {
+                req_id: 8,
+                stop_on_error: true,
+                stop_on_dhash_drift: true,
+                expected_seq: Some(43),
+                steps: vec![
+                    ActionStep {
+                        action: "HOTKEY".into(),
+                        target_id: 16_777_217,
+                        text: None,
+                        delta_y: None,
+                        vk: None,
+                        label: None,
+                        action_result: None,
+                        expected_seq: Some(43),
+                        expected_dhash: Some(0x0123_4567_89ab_cdef),
+                        humanize: Some(false),
+                        verify_ms: None,
+                        key_code: Some("KeyS".into()),
+                        hid_usage: Some(0x16),
+                        modifiers: Some(0b0010),
+                        to_target_id: None,
+                        wait_until: Some(WaitPredicate::LabelContains {
+                            target_id: 16_777_217,
+                            text: "Saved".into(),
+                        }),
+                        wait_timeout_ms: Some(500),
+                    },
+                    ActionStep {
+                        action: "DRAG".into(),
+                        target_id: 16_777_217,
+                        text: None,
+                        delta_y: None,
+                        vk: None,
+                        label: None,
+                        action_result: None,
+                        expected_seq: None,
+                        expected_dhash: None,
+                        humanize: Some(true),
+                        verify_ms: None,
+                        key_code: None,
+                        hid_usage: None,
+                        modifiers: None,
+                        to_target_id: Some(16_777_219),
+                        wait_until: Some(WaitPredicate::SeqChanged { min_seq: 44 }),
+                        wait_timeout_ms: Some(300),
+                    },
+                ],
+            },
+        ),
+        (
+            "action_batch_result",
+            IpcMessage::ActionBatchResult {
+                req_id: 8,
+                ok: true,
+                completed: 2,
+                simulated: true,
+                results: vec![
+                    BatchStepResult {
+                        index: 0,
+                        action: "HOTKEY".into(),
+                        target_id: 16_777_217,
+                        route: "DIRECT".into(),
+                        ok: true,
+                        simulated: true,
+                        error: None,
+                    },
+                    BatchStepResult {
+                        index: 1,
+                        action: "DRAG".into(),
+                        target_id: 16_777_217,
+                        route: "DIRECT".into(),
+                        ok: true,
+                        simulated: true,
+                        error: None,
+                    },
+                ],
+                error: None,
+            },
+        ),
+        (
+            "crop_query",
+            IpcMessage::CropQuery {
+                req_id: 9,
+                target_id: Some(16_777_217),
+                rect: Some([100, 120, 102, 122]),
+                target_dpi: Some(1.0),
+                expected_seq: Some(43),
+                format: CropFormat::Bgra8,
+            },
+        ),
+        (
+            "crop_result",
+            IpcMessage::CropResult {
+                req_id: 9,
+                ok: true,
+                seq: 43,
+                rect: [100, 120, 102, 122],
+                width: 2,
+                height: 2,
+                format: CropFormat::Bgra8,
+                zero_copy: true,
+                pixels: vec![
+                    0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF, 0x70, 0x80, 0x90, 0xFF, 0xA0,
+                    0xB0, 0xC0, 0xFF,
+                ],
+                error: None,
+            },
+        ),
+        (
+            "channel_cmd",
+            IpcMessage::ChannelCmd {
+                req_id: 10,
+                kind: ChannelKind::ExecRead,
+                program: Some("git".into()),
+                args: vec!["status".into(), "--short".into()],
+                path: Some(".".into()),
+                max_bytes: Some(4096),
+                timeout_ms: Some(1500),
+                source_node_id: Some(16_777_217),
+                taint: Some(Taint::new(
+                    IntegrityLevel::Trusted,
+                    ConfidentialityLevel::Public,
+                )),
+            },
+        ),
+        (
+            "channel_result",
+            IpcMessage::ChannelResult {
+                req_id: 10,
+                kind: ChannelKind::ExecRead,
+                ok: true,
+                simulated: true,
+                exit_code: Some(0),
+                stdout: b"ok\n".to_vec(),
+                stderr: Vec::new(),
+                truncated: false,
+                error: None,
             },
         ),
     ]

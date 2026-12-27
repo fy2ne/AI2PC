@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::diff::{DiffFrame, Mutation, NodePatch};
-use crate::ipc::{CapabilityMode, IpcMessage};
+use crate::ipc::{
+    ActionStep, BatchStepResult, CapabilityMode, ChannelKind, CropFormat, IpcMessage, WaitPredicate,
+};
+use crate::keys::VALID_MODIFIERS;
 use crate::{
     ConfidentialityLevel, IntegrityLevel, NodeType, SceneGraph, SceneNode, Taint, Viewport,
 };
@@ -17,6 +20,10 @@ pub const MAX_STRING_POOL: usize = 16_384;
 pub const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MUTATIONS: usize = 65_536;
 pub const MAX_CAPABILITIES: usize = 256;
+pub const MAX_BATCH_STEPS: usize = 64;
+pub const MAX_CROP_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CHANNEL_ARGS: usize = 64;
+pub const MAX_CHANNEL_OUTPUT_BYTES: usize = 1024 * 1024;
 
 const KIND_HANDSHAKE: u8 = 1;
 const KIND_HANDSHAKE_ACK: u8 = 2;
@@ -26,6 +33,12 @@ const KIND_ACTION: u8 = 5;
 const KIND_ACTION_RESULT: u8 = 6;
 const KIND_ACTION_VERIFIED: u8 = 7;
 const KIND_HEARTBEAT: u8 = 8;
+const KIND_ACTION_BATCH: u8 = 9;
+const KIND_ACTION_BATCH_RESULT: u8 = 10;
+const KIND_CROP_QUERY: u8 = 11;
+const KIND_CROP_RESULT: u8 = 12;
+const KIND_CHANNEL_CMD: u8 = 13;
+const KIND_CHANNEL_RESULT: u8 = 14;
 
 const MUT_INSERT: u8 = 1;
 const MUT_REMOVE: u8 = 2;
@@ -33,9 +46,21 @@ const MUT_UPDATE: u8 = 3;
 const MUT_REPARENT: u8 = 4;
 const MUT_MOVE_BATCH: u8 = 5;
 
+const WAIT_NONE: u8 = 0;
+const WAIT_NODE_EXISTS: u8 = 1;
+const WAIT_NODE_GONE: u8 = 2;
+const WAIT_LABEL_CONTAINS: u8 = 3;
+const WAIT_VALUE_EQUALS: u8 = 4;
+const WAIT_SEQ_CHANGED: u8 = 5;
+const WAIT_DHASH_CHANGED: u8 = 6;
+
 const VALID_HANDSHAKE_FLAGS: u8 = 0b0000_0011;
 const VALID_DIFF_META_FLAGS: u8 = 0b0000_0011;
-const VALID_ACTION_FLAGS: u16 = (1 << 9) - 1;
+const VALID_ACTION_FLAGS: u16 = (1 << 13) - 1;
+const VALID_STEP_FLAGS: u16 = (1 << 15) - 1;
+const VALID_BATCH_FLAGS: u8 = 0b0000_0111;
+const VALID_CROP_QUERY_FLAGS: u8 = 0b0000_1111;
+const VALID_CHANNEL_CMD_FLAGS: u8 = 0b0011_1111;
 const VALID_STATE_BITS: u16 = (1 << 15) - 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +112,12 @@ pub fn encode_ipc_binary(msg: &IpcMessage) -> Result<Vec<u8>, WireError> {
         IpcMessage::ActionResult { .. } => KIND_ACTION_RESULT,
         IpcMessage::ActionVerified { .. } => KIND_ACTION_VERIFIED,
         IpcMessage::Heartbeat { .. } => KIND_HEARTBEAT,
+        IpcMessage::ActionBatch { .. } => KIND_ACTION_BATCH,
+        IpcMessage::ActionBatchResult { .. } => KIND_ACTION_BATCH_RESULT,
+        IpcMessage::CropQuery { .. } => KIND_CROP_QUERY,
+        IpcMessage::CropResult { .. } => KIND_CROP_RESULT,
+        IpcMessage::ChannelCmd { .. } => KIND_CHANNEL_CMD,
+        IpcMessage::ChannelResult { .. } => KIND_CHANNEL_RESULT,
     };
     out.push(kind);
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -225,7 +256,16 @@ pub fn encode_ipc_binary(msg: &IpcMessage) -> Result<Vec<u8>, WireError> {
             expected_dhash,
             humanize,
             verify_ms,
+            key_code,
+            hid_usage,
+            modifiers,
+            to_target_id,
         } => {
+            if let Some(m) = modifiers {
+                if (m & !VALID_MODIFIERS) != 0 {
+                    return Err(WireError::CorruptData("unknown modifier flag bits"));
+                }
+            }
             put_u64(&mut out, *req_id);
             put_str(&mut out, action)?;
             put_u32(&mut out, *target_id);
@@ -257,6 +297,18 @@ pub fn encode_ipc_binary(msg: &IpcMessage) -> Result<Vec<u8>, WireError> {
             if verify_ms.is_some() {
                 flags |= 1 << 8;
             }
+            if key_code.is_some() {
+                flags |= 1 << 9;
+            }
+            if hid_usage.is_some() {
+                flags |= 1 << 10;
+            }
+            if modifiers.is_some() {
+                flags |= 1 << 11;
+            }
+            if to_target_id.is_some() {
+                flags |= 1 << 12;
+            }
             out.extend_from_slice(&flags.to_le_bytes());
             if let Some(s) = text {
                 put_str(&mut out, s)?;
@@ -284,6 +336,18 @@ pub fn encode_ipc_binary(msg: &IpcMessage) -> Result<Vec<u8>, WireError> {
             }
             if let Some(v) = verify_ms {
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Some(s) = key_code {
+                put_str(&mut out, s)?;
+            }
+            if let Some(v) = hid_usage {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Some(m) = modifiers {
+                out.push(*m);
+            }
+            if let Some(t) = to_target_id {
+                put_u32(&mut out, *t);
             }
         }
         IpcMessage::ActionResult {
@@ -320,6 +384,249 @@ pub fn encode_ipc_binary(msg: &IpcMessage) -> Result<Vec<u8>, WireError> {
             put_u32(&mut out, *caused_deltas);
             out.push(u8::from(*target_changed));
             put_u64(&mut out, *seq);
+            put_opt_str(&mut out, error)?;
+        }
+        IpcMessage::ActionBatch {
+            req_id,
+            stop_on_error,
+            stop_on_dhash_drift,
+            expected_seq,
+            steps,
+        } => {
+            if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
+                return Err(WireError::LimitExceeded(
+                    "batch steps must be in 1..=MAX_BATCH_STEPS",
+                ));
+            }
+            put_u64(&mut out, *req_id);
+            let mut flags = 0u8;
+            if *stop_on_error {
+                flags |= 1 << 0;
+            }
+            if *stop_on_dhash_drift {
+                flags |= 1 << 1;
+            }
+            if expected_seq.is_some() {
+                flags |= 1 << 2;
+            }
+            out.push(flags);
+            if let Some(s) = expected_seq {
+                put_u64(&mut out, *s);
+            }
+            out.push(steps.len() as u8);
+            for step in steps {
+                put_action_step(&mut out, step)?;
+            }
+        }
+        IpcMessage::ActionBatchResult {
+            req_id,
+            ok,
+            completed,
+            simulated,
+            results,
+            error,
+        } => {
+            if results.len() > MAX_BATCH_STEPS {
+                return Err(WireError::LimitExceeded(
+                    "batch results exceed MAX_BATCH_STEPS",
+                ));
+            }
+            put_u64(&mut out, *req_id);
+            out.push(u8::from(*ok));
+            out.extend_from_slice(&completed.to_le_bytes());
+            out.push(u8::from(*simulated));
+            out.push(results.len() as u8);
+            for r in results {
+                out.extend_from_slice(&r.index.to_le_bytes());
+                put_str(&mut out, &r.action)?;
+                put_u32(&mut out, r.target_id);
+                put_str(&mut out, &r.route)?;
+                out.push(u8::from(r.ok));
+                out.push(u8::from(r.simulated));
+                put_opt_str(&mut out, &r.error)?;
+            }
+            put_opt_str(&mut out, error)?;
+        }
+        IpcMessage::CropQuery {
+            req_id,
+            target_id,
+            rect,
+            target_dpi,
+            expected_seq,
+            format,
+        } => {
+            if let Some(dpi) = target_dpi {
+                if !dpi.is_finite() || *dpi <= 0.0 || *dpi > 4.0 {
+                    return Err(WireError::CorruptData("invalid crop target_dpi"));
+                }
+            }
+            put_u64(&mut out, *req_id);
+            let mut flags = 0u8;
+            if target_id.is_some() {
+                flags |= 1 << 0;
+            }
+            if rect.is_some() {
+                flags |= 1 << 1;
+            }
+            if target_dpi.is_some() {
+                flags |= 1 << 2;
+            }
+            if expected_seq.is_some() {
+                flags |= 1 << 3;
+            }
+            out.push(flags);
+            if let Some(id) = target_id {
+                put_u32(&mut out, *id);
+            }
+            if let Some(rc) = rect {
+                for c in rc {
+                    put_i32(&mut out, *c);
+                }
+            }
+            if let Some(dpi) = target_dpi {
+                out.extend_from_slice(&dpi.to_le_bytes());
+            }
+            if let Some(seq) = expected_seq {
+                put_u64(&mut out, *seq);
+            }
+            out.push(crop_format_to_u8(*format));
+        }
+        IpcMessage::CropResult {
+            req_id,
+            ok,
+            seq,
+            rect,
+            width,
+            height,
+            format,
+            zero_copy,
+            pixels,
+            error,
+        } => {
+            if pixels.len() > MAX_CROP_BYTES {
+                return Err(WireError::LimitExceeded(
+                    "crop pixels exceed MAX_CROP_BYTES",
+                ));
+            }
+            if *ok {
+                let expected = (u64::from(*width))
+                    .saturating_mul(u64::from(*height))
+                    .saturating_mul(4);
+                if pixels.len() as u64 != expected {
+                    return Err(WireError::CorruptData(
+                        "crop pixels length does not match width*height*4",
+                    ));
+                }
+            } else if !pixels.is_empty() {
+                return Err(WireError::CorruptData("failed crop must have empty pixels"));
+            }
+            put_u64(&mut out, *req_id);
+            out.push(u8::from(*ok));
+            put_u64(&mut out, *seq);
+            for c in rect {
+                put_i32(&mut out, *c);
+            }
+            put_u32(&mut out, *width);
+            put_u32(&mut out, *height);
+            out.push(crop_format_to_u8(*format));
+            out.push(u8::from(*zero_copy));
+            put_u32(&mut out, checked_u32(pixels.len(), "crop pixels")?);
+            out.extend_from_slice(pixels);
+            put_opt_str(&mut out, error)?;
+        }
+        IpcMessage::ChannelCmd {
+            req_id,
+            kind,
+            program,
+            args,
+            path,
+            max_bytes,
+            timeout_ms,
+            source_node_id,
+            taint,
+        } => {
+            if args.len() > MAX_CHANNEL_ARGS {
+                return Err(WireError::LimitExceeded(
+                    "channel args exceed MAX_CHANNEL_ARGS",
+                ));
+            }
+            put_u64(&mut out, *req_id);
+            out.push(channel_kind_to_u8(*kind));
+            let mut flags = 0u8;
+            if program.is_some() {
+                flags |= 1 << 0;
+            }
+            if path.is_some() {
+                flags |= 1 << 1;
+            }
+            if max_bytes.is_some() {
+                flags |= 1 << 2;
+            }
+            if timeout_ms.is_some() {
+                flags |= 1 << 3;
+            }
+            if source_node_id.is_some() {
+                flags |= 1 << 4;
+            }
+            if taint.is_some() {
+                flags |= 1 << 5;
+            }
+            out.push(flags);
+            if let Some(p) = program {
+                put_str(&mut out, p)?;
+            }
+            put_u32(&mut out, checked_u32(args.len(), "channel args")?);
+            for a in args {
+                put_str(&mut out, a)?;
+            }
+            if let Some(p) = path {
+                put_str(&mut out, p)?;
+            }
+            if let Some(m) = max_bytes {
+                put_u32(&mut out, *m);
+            }
+            if let Some(t) = timeout_ms {
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+            if let Some(id) = source_node_id {
+                put_u32(&mut out, *id);
+            }
+            if let Some(t) = taint {
+                put_taint(&mut out, *t);
+            }
+        }
+        IpcMessage::ChannelResult {
+            req_id,
+            kind,
+            ok,
+            simulated,
+            exit_code,
+            stdout,
+            stderr,
+            truncated,
+            error,
+        } => {
+            if stdout.len() > MAX_CHANNEL_OUTPUT_BYTES || stderr.len() > MAX_CHANNEL_OUTPUT_BYTES {
+                return Err(WireError::LimitExceeded(
+                    "channel output exceeds MAX_CHANNEL_OUTPUT_BYTES",
+                ));
+            }
+            put_u64(&mut out, *req_id);
+            out.push(channel_kind_to_u8(*kind));
+            out.push(u8::from(*ok));
+            out.push(u8::from(*simulated));
+            match exit_code {
+                Some(c) => {
+                    out.push(1);
+                    put_i32(&mut out, *c);
+                }
+                None => out.push(0),
+            }
+            put_u32(&mut out, checked_u32(stdout.len(), "channel stdout")?);
+            out.extend_from_slice(stdout);
+            put_u32(&mut out, checked_u32(stderr.len(), "channel stderr")?);
+            out.extend_from_slice(stderr);
+            out.push(u8::from(*truncated));
             put_opt_str(&mut out, error)?;
         }
     }
@@ -554,6 +861,30 @@ pub fn decode_ipc_binary(buf: &[u8]) -> Result<IpcMessage, WireError> {
             } else {
                 None
             };
+            let key_code = if flags & (1 << 9) != 0 {
+                Some(r.get_str()?)
+            } else {
+                None
+            };
+            let hid_usage = if flags & (1 << 10) != 0 {
+                Some(r.get_u16()?)
+            } else {
+                None
+            };
+            let modifiers = if flags & (1 << 11) != 0 {
+                let m = r.get_u8()?;
+                if (m & !VALID_MODIFIERS) != 0 {
+                    return Err(WireError::CorruptData("unknown modifier flag bits"));
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let to_target_id = if flags & (1 << 12) != 0 {
+                Some(r.get_u32()?)
+            } else {
+                None
+            };
             IpcMessage::Action {
                 req_id,
                 action,
@@ -567,6 +898,10 @@ pub fn decode_ipc_binary(buf: &[u8]) -> Result<IpcMessage, WireError> {
                 expected_dhash,
                 humanize,
                 verify_ms,
+                key_code,
+                hid_usage,
+                modifiers,
+                to_target_id,
             }
         }
         KIND_ACTION_RESULT => {
@@ -604,6 +939,259 @@ pub fn decode_ipc_binary(buf: &[u8]) -> Result<IpcMessage, WireError> {
                 caused_deltas,
                 target_changed,
                 seq,
+                error,
+            }
+        }
+        KIND_ACTION_BATCH => {
+            let req_id = r.get_u64()?;
+            let flags = r.get_u8()?;
+            if (flags & !VALID_BATCH_FLAGS) != 0 {
+                return Err(WireError::CorruptData("unknown batch flag bits"));
+            }
+            let stop_on_error = (flags & (1 << 0)) != 0;
+            let stop_on_dhash_drift = (flags & (1 << 1)) != 0;
+            let expected_seq = if (flags & (1 << 2)) != 0 {
+                Some(r.get_u64()?)
+            } else {
+                None
+            };
+            let count = r.get_u8()? as usize;
+            if count == 0 || count > MAX_BATCH_STEPS {
+                return Err(WireError::LimitExceeded(
+                    "batch steps must be in 1..=MAX_BATCH_STEPS",
+                ));
+            }
+            let mut steps = Vec::with_capacity(count);
+            for _ in 0..count {
+                steps.push(r.get_action_step()?);
+            }
+            IpcMessage::ActionBatch {
+                req_id,
+                stop_on_error,
+                stop_on_dhash_drift,
+                expected_seq,
+                steps,
+            }
+        }
+        KIND_ACTION_BATCH_RESULT => {
+            let req_id = r.get_u64()?;
+            let ok = r.get_bool()?;
+            let completed = r.get_u16()?;
+            let simulated = r.get_bool()?;
+            let count = r.get_u8()? as usize;
+            if count > MAX_BATCH_STEPS {
+                return Err(WireError::LimitExceeded(
+                    "batch results exceed MAX_BATCH_STEPS",
+                ));
+            }
+            let mut results = Vec::with_capacity(count);
+            for _ in 0..count {
+                let index = r.get_u16()?;
+                let action = r.get_str()?;
+                let target_id = r.get_u32()?;
+                let route = r.get_str()?;
+                let step_ok = r.get_bool()?;
+                let step_sim = r.get_bool()?;
+                let step_err = r.get_opt_str()?;
+                results.push(BatchStepResult {
+                    index,
+                    action,
+                    target_id,
+                    route,
+                    ok: step_ok,
+                    simulated: step_sim,
+                    error: step_err,
+                });
+            }
+            let error = r.get_opt_str()?;
+            IpcMessage::ActionBatchResult {
+                req_id,
+                ok,
+                completed,
+                simulated,
+                results,
+                error,
+            }
+        }
+        KIND_CROP_QUERY => {
+            let req_id = r.get_u64()?;
+            let flags = r.get_u8()?;
+            if (flags & !VALID_CROP_QUERY_FLAGS) != 0 {
+                return Err(WireError::CorruptData("unknown crop query flag bits"));
+            }
+            let target_id = if (flags & (1 << 0)) != 0 {
+                Some(r.get_u32()?)
+            } else {
+                None
+            };
+            let rect = if (flags & (1 << 1)) != 0 {
+                Some([r.get_i32()?, r.get_i32()?, r.get_i32()?, r.get_i32()?])
+            } else {
+                None
+            };
+            let target_dpi = if (flags & (1 << 2)) != 0 {
+                let dpi = r.get_f32()?;
+                if !dpi.is_finite() || dpi <= 0.0 || dpi > 4.0 {
+                    return Err(WireError::CorruptData("invalid crop target_dpi"));
+                }
+                Some(dpi)
+            } else {
+                None
+            };
+            let expected_seq = if (flags & (1 << 3)) != 0 {
+                Some(r.get_u64()?)
+            } else {
+                None
+            };
+            let format = u8_to_crop_format(r.get_u8()?)?;
+            IpcMessage::CropQuery {
+                req_id,
+                target_id,
+                rect,
+                target_dpi,
+                expected_seq,
+                format,
+            }
+        }
+        KIND_CROP_RESULT => {
+            let req_id = r.get_u64()?;
+            let ok = r.get_bool()?;
+            let seq = r.get_u64()?;
+            let rect = [r.get_i32()?, r.get_i32()?, r.get_i32()?, r.get_i32()?];
+            let width = r.get_u32()?;
+            let height = r.get_u32()?;
+            let format = u8_to_crop_format(r.get_u8()?)?;
+            let zero_copy = r.get_bool()?;
+            let px_len = r.get_u32()? as usize;
+            if px_len > MAX_CROP_BYTES {
+                return Err(WireError::LimitExceeded(
+                    "crop pixels exceed MAX_CROP_BYTES",
+                ));
+            }
+            if ok {
+                let expected = u64::from(width)
+                    .saturating_mul(u64::from(height))
+                    .saturating_mul(4);
+                if px_len as u64 != expected {
+                    return Err(WireError::CorruptData(
+                        "crop pixels length does not match width*height*4",
+                    ));
+                }
+            } else if px_len != 0 {
+                return Err(WireError::CorruptData("failed crop must have empty pixels"));
+            }
+            r.account_bytes(px_len)?;
+            let pixels = r.take(px_len)?.to_vec();
+            let error = r.get_opt_str()?;
+            IpcMessage::CropResult {
+                req_id,
+                ok,
+                seq,
+                rect,
+                width,
+                height,
+                format,
+                zero_copy,
+                pixels,
+                error,
+            }
+        }
+        KIND_CHANNEL_CMD => {
+            let req_id = r.get_u64()?;
+            let kind = u8_to_channel_kind(r.get_u8()?)?;
+            let flags = r.get_u8()?;
+            if (flags & !VALID_CHANNEL_CMD_FLAGS) != 0 {
+                return Err(WireError::CorruptData("unknown channel cmd flag bits"));
+            }
+            let program = if (flags & (1 << 0)) != 0 {
+                Some(r.get_str()?)
+            } else {
+                None
+            };
+            let arg_count = r.get_u32()? as usize;
+            if arg_count > MAX_CHANNEL_ARGS {
+                return Err(WireError::LimitExceeded(
+                    "channel args exceed MAX_CHANNEL_ARGS",
+                ));
+            }
+            let mut args = Vec::with_capacity(arg_count);
+            for _ in 0..arg_count {
+                args.push(r.get_str()?);
+            }
+            let path = if (flags & (1 << 1)) != 0 {
+                Some(r.get_str()?)
+            } else {
+                None
+            };
+            let max_bytes = if (flags & (1 << 2)) != 0 {
+                Some(r.get_u32()?)
+            } else {
+                None
+            };
+            let timeout_ms = if (flags & (1 << 3)) != 0 {
+                Some(r.get_u16()?)
+            } else {
+                None
+            };
+            let source_node_id = if (flags & (1 << 4)) != 0 {
+                Some(r.get_u32()?)
+            } else {
+                None
+            };
+            let taint = if (flags & (1 << 5)) != 0 {
+                Some(r.get_taint()?)
+            } else {
+                None
+            };
+            IpcMessage::ChannelCmd {
+                req_id,
+                kind,
+                program,
+                args,
+                path,
+                max_bytes,
+                timeout_ms,
+                source_node_id,
+                taint,
+            }
+        }
+        KIND_CHANNEL_RESULT => {
+            let req_id = r.get_u64()?;
+            let kind = u8_to_channel_kind(r.get_u8()?)?;
+            let ok = r.get_bool()?;
+            let simulated = r.get_bool()?;
+            let exit_code = match r.get_u8()? {
+                0 => None,
+                1 => Some(r.get_i32()?),
+                other => return Err(WireError::InvalidEnum(other)),
+            };
+            let stdout_len = r.get_u32()? as usize;
+            if stdout_len > MAX_CHANNEL_OUTPUT_BYTES {
+                return Err(WireError::LimitExceeded(
+                    "channel stdout exceeds MAX_CHANNEL_OUTPUT_BYTES",
+                ));
+            }
+            r.account_bytes(stdout_len)?;
+            let stdout = r.take(stdout_len)?.to_vec();
+            let stderr_len = r.get_u32()? as usize;
+            if stderr_len > MAX_CHANNEL_OUTPUT_BYTES {
+                return Err(WireError::LimitExceeded(
+                    "channel stderr exceeds MAX_CHANNEL_OUTPUT_BYTES",
+                ));
+            }
+            r.account_bytes(stderr_len)?;
+            let stderr = r.take(stderr_len)?.to_vec();
+            let truncated = r.get_bool()?;
+            let error = r.get_opt_str()?;
+            IpcMessage::ChannelResult {
+                req_id,
+                kind,
+                ok,
+                simulated,
+                exit_code,
+                stdout,
+                stderr,
+                truncated,
                 error,
             }
         }
@@ -695,6 +1283,178 @@ fn u8_to_mode(v: u8) -> Result<CapabilityMode, WireError> {
         3 => Ok(CapabilityMode::Act),
         _ => Err(WireError::InvalidEnum(v)),
     }
+}
+
+fn crop_format_to_u8(f: CropFormat) -> u8 {
+    match f {
+        CropFormat::Bgra8 => 0,
+        CropFormat::Rgba8 => 1,
+    }
+}
+
+fn u8_to_crop_format(v: u8) -> Result<CropFormat, WireError> {
+    match v {
+        0 => Ok(CropFormat::Bgra8),
+        1 => Ok(CropFormat::Rgba8),
+        _ => Err(WireError::InvalidEnum(v)),
+    }
+}
+
+fn channel_kind_to_u8(k: ChannelKind) -> u8 {
+    match k {
+        ChannelKind::ExecRead => 0,
+        ChannelKind::ExecWrite => 1,
+        ChannelKind::FsRead => 2,
+    }
+}
+
+fn u8_to_channel_kind(v: u8) -> Result<ChannelKind, WireError> {
+    match v {
+        0 => Ok(ChannelKind::ExecRead),
+        1 => Ok(ChannelKind::ExecWrite),
+        2 => Ok(ChannelKind::FsRead),
+        _ => Err(WireError::InvalidEnum(v)),
+    }
+}
+
+fn put_wait_predicate(out: &mut Vec<u8>, pred: &WaitPredicate) -> Result<(), WireError> {
+    match pred {
+        WaitPredicate::None => out.push(WAIT_NONE),
+        WaitPredicate::NodeExists { target_id } => {
+            out.push(WAIT_NODE_EXISTS);
+            put_u32(out, *target_id);
+        }
+        WaitPredicate::NodeGone { target_id } => {
+            out.push(WAIT_NODE_GONE);
+            put_u32(out, *target_id);
+        }
+        WaitPredicate::LabelContains { target_id, text } => {
+            out.push(WAIT_LABEL_CONTAINS);
+            put_u32(out, *target_id);
+            put_str(out, text)?;
+        }
+        WaitPredicate::ValueEquals { target_id, text } => {
+            out.push(WAIT_VALUE_EQUALS);
+            put_u32(out, *target_id);
+            put_str(out, text)?;
+        }
+        WaitPredicate::SeqChanged { min_seq } => {
+            out.push(WAIT_SEQ_CHANGED);
+            put_u64(out, *min_seq);
+        }
+        WaitPredicate::DhashChanged {
+            target_id,
+            prev_dhash,
+        } => {
+            out.push(WAIT_DHASH_CHANGED);
+            put_u32(out, *target_id);
+            put_u64(out, *prev_dhash);
+        }
+    }
+    Ok(())
+}
+
+fn put_action_step(out: &mut Vec<u8>, s: &ActionStep) -> Result<(), WireError> {
+    if let Some(m) = s.modifiers {
+        if (m & !VALID_MODIFIERS) != 0 {
+            return Err(WireError::CorruptData("unknown modifier flag bits"));
+        }
+    }
+    put_str(out, &s.action)?;
+    put_u32(out, s.target_id);
+    let mut flags = 0u16;
+    if s.text.is_some() {
+        flags |= 1 << 0;
+    }
+    if s.delta_y.is_some() {
+        flags |= 1 << 1;
+    }
+    if s.vk.is_some() {
+        flags |= 1 << 2;
+    }
+    if s.label.is_some() {
+        flags |= 1 << 3;
+    }
+    if s.action_result.is_some() {
+        flags |= 1 << 4;
+    }
+    if s.expected_seq.is_some() {
+        flags |= 1 << 5;
+    }
+    if s.expected_dhash.is_some() {
+        flags |= 1 << 6;
+    }
+    if s.humanize.is_some() {
+        flags |= 1 << 7;
+    }
+    if s.verify_ms.is_some() {
+        flags |= 1 << 8;
+    }
+    if s.key_code.is_some() {
+        flags |= 1 << 9;
+    }
+    if s.hid_usage.is_some() {
+        flags |= 1 << 10;
+    }
+    if s.modifiers.is_some() {
+        flags |= 1 << 11;
+    }
+    if s.to_target_id.is_some() {
+        flags |= 1 << 12;
+    }
+    if s.wait_until.is_some() {
+        flags |= 1 << 13;
+    }
+    if s.wait_timeout_ms.is_some() {
+        flags |= 1 << 14;
+    }
+    out.extend_from_slice(&flags.to_le_bytes());
+    if let Some(ref v) = s.text {
+        put_str(out, v)?;
+    }
+    if let Some(v) = s.delta_y {
+        put_i32(out, v);
+    }
+    if let Some(v) = s.vk {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(ref v) = s.label {
+        put_str(out, v)?;
+    }
+    if let Some(ref v) = s.action_result {
+        put_str(out, v)?;
+    }
+    if let Some(v) = s.expected_seq {
+        put_u64(out, v);
+    }
+    if let Some(v) = s.expected_dhash {
+        put_u64(out, v);
+    }
+    if let Some(v) = s.humanize {
+        out.push(u8::from(v));
+    }
+    if let Some(v) = s.verify_ms {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(ref v) = s.key_code {
+        put_str(out, v)?;
+    }
+    if let Some(v) = s.hid_usage {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = s.modifiers {
+        out.push(v);
+    }
+    if let Some(v) = s.to_target_id {
+        put_u32(out, v);
+    }
+    if let Some(ref pred) = s.wait_until {
+        put_wait_predicate(out, pred)?;
+    }
+    if let Some(v) = s.wait_timeout_ms {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(())
 }
 
 fn put_taint(out: &mut Vec<u8>, t: Taint) {
@@ -1393,6 +2153,141 @@ impl<'a> Reader<'a> {
         }
         Ok(p)
     }
+
+    fn get_wait_predicate(&mut self) -> Result<WaitPredicate, WireError> {
+        match self.get_u8()? {
+            WAIT_NONE => Ok(WaitPredicate::None),
+            WAIT_NODE_EXISTS => Ok(WaitPredicate::NodeExists {
+                target_id: self.get_u32()?,
+            }),
+            WAIT_NODE_GONE => Ok(WaitPredicate::NodeGone {
+                target_id: self.get_u32()?,
+            }),
+            WAIT_LABEL_CONTAINS => Ok(WaitPredicate::LabelContains {
+                target_id: self.get_u32()?,
+                text: self.get_str()?,
+            }),
+            WAIT_VALUE_EQUALS => Ok(WaitPredicate::ValueEquals {
+                target_id: self.get_u32()?,
+                text: self.get_str()?,
+            }),
+            WAIT_SEQ_CHANGED => Ok(WaitPredicate::SeqChanged {
+                min_seq: self.get_u64()?,
+            }),
+            WAIT_DHASH_CHANGED => Ok(WaitPredicate::DhashChanged {
+                target_id: self.get_u32()?,
+                prev_dhash: self.get_u64()?,
+            }),
+            other => Err(WireError::InvalidEnum(other)),
+        }
+    }
+
+    fn get_action_step(&mut self) -> Result<ActionStep, WireError> {
+        let action = self.get_str()?;
+        let target_id = self.get_u32()?;
+        let flags = self.get_u16()?;
+        if (flags & !VALID_STEP_FLAGS) != 0 {
+            return Err(WireError::CorruptData("unknown action step flag bits"));
+        }
+        let text = if flags & (1 << 0) != 0 {
+            Some(self.get_str()?)
+        } else {
+            None
+        };
+        let delta_y = if flags & (1 << 1) != 0 {
+            Some(self.get_i32()?)
+        } else {
+            None
+        };
+        let vk = if flags & (1 << 2) != 0 {
+            Some(self.get_u16()?)
+        } else {
+            None
+        };
+        let label = if flags & (1 << 3) != 0 {
+            Some(self.get_str()?)
+        } else {
+            None
+        };
+        let action_result = if flags & (1 << 4) != 0 {
+            Some(self.get_str()?)
+        } else {
+            None
+        };
+        let expected_seq = if flags & (1 << 5) != 0 {
+            Some(self.get_u64()?)
+        } else {
+            None
+        };
+        let expected_dhash = if flags & (1 << 6) != 0 {
+            Some(self.get_u64()?)
+        } else {
+            None
+        };
+        let humanize = if flags & (1 << 7) != 0 {
+            Some(self.get_bool()?)
+        } else {
+            None
+        };
+        let verify_ms = if flags & (1 << 8) != 0 {
+            Some(self.get_u16()?)
+        } else {
+            None
+        };
+        let key_code = if flags & (1 << 9) != 0 {
+            Some(self.get_str()?)
+        } else {
+            None
+        };
+        let hid_usage = if flags & (1 << 10) != 0 {
+            Some(self.get_u16()?)
+        } else {
+            None
+        };
+        let modifiers = if flags & (1 << 11) != 0 {
+            let m = self.get_u8()?;
+            if (m & !VALID_MODIFIERS) != 0 {
+                return Err(WireError::CorruptData("unknown modifier flag bits"));
+            }
+            Some(m)
+        } else {
+            None
+        };
+        let to_target_id = if flags & (1 << 12) != 0 {
+            Some(self.get_u32()?)
+        } else {
+            None
+        };
+        let wait_until = if flags & (1 << 13) != 0 {
+            Some(self.get_wait_predicate()?)
+        } else {
+            None
+        };
+        let wait_timeout_ms = if flags & (1 << 14) != 0 {
+            Some(self.get_u16()?)
+        } else {
+            None
+        };
+        Ok(ActionStep {
+            action,
+            target_id,
+            text,
+            delta_y,
+            vk,
+            label,
+            action_result,
+            expected_seq,
+            expected_dhash,
+            humanize,
+            verify_ms,
+            key_code,
+            hid_usage,
+            modifiers,
+            to_target_id,
+            wait_until,
+            wait_timeout_ms,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1509,6 +2404,99 @@ mod tests {
                 expected_dhash: Some(0xdeadbeef),
                 humanize: Some(false),
                 verify_ms: Some(80),
+                key_code: Some("Enter".into()),
+                hid_usage: Some(0x28),
+                modifiers: Some(0b0010),
+                to_target_id: Some(200),
+            },
+            IpcMessage::ActionBatch {
+                req_id: 8,
+                stop_on_error: true,
+                stop_on_dhash_drift: true,
+                expected_seq: Some(43),
+                steps: vec![ActionStep {
+                    action: "HOTKEY".into(),
+                    target_id: 100,
+                    text: None,
+                    delta_y: None,
+                    vk: None,
+                    label: None,
+                    action_result: None,
+                    expected_seq: Some(43),
+                    expected_dhash: Some(0xdeadbeef),
+                    humanize: Some(false),
+                    verify_ms: None,
+                    key_code: Some("KeyS".into()),
+                    hid_usage: None,
+                    modifiers: Some(0b0010),
+                    to_target_id: None,
+                    wait_until: Some(WaitPredicate::LabelContains {
+                        target_id: 100,
+                        text: "Saved".into(),
+                    }),
+                    wait_timeout_ms: Some(500),
+                }],
+            },
+            IpcMessage::ActionBatchResult {
+                req_id: 8,
+                ok: true,
+                completed: 1,
+                simulated: true,
+                results: vec![BatchStepResult {
+                    index: 0,
+                    action: "HOTKEY".into(),
+                    target_id: 100,
+                    route: "DIRECT".into(),
+                    ok: true,
+                    simulated: true,
+                    error: None,
+                }],
+                error: None,
+            },
+            IpcMessage::CropQuery {
+                req_id: 9,
+                target_id: Some(100),
+                rect: Some([0, 0, 2, 2]),
+                target_dpi: Some(1.0),
+                expected_seq: Some(43),
+                format: CropFormat::Bgra8,
+            },
+            IpcMessage::CropResult {
+                req_id: 9,
+                ok: true,
+                seq: 43,
+                rect: [0, 0, 2, 2],
+                width: 2,
+                height: 2,
+                format: CropFormat::Bgra8,
+                zero_copy: true,
+                pixels: vec![0x11; 16],
+                error: None,
+            },
+            IpcMessage::ChannelCmd {
+                req_id: 10,
+                kind: ChannelKind::FsRead,
+                program: None,
+                args: vec![],
+                path: Some("README.md".into()),
+                max_bytes: Some(4096),
+                timeout_ms: Some(1000),
+                source_node_id: Some(100),
+                taint: Some(Taint::new(
+                    IntegrityLevel::Trusted,
+                    ConfidentialityLevel::Public,
+                )),
+            },
+            IpcMessage::ChannelResult {
+                req_id: 10,
+                kind: ChannelKind::FsRead,
+                ok: true,
+                simulated: false,
+                exit_code: Some(0),
+                stdout: b"ok".to_vec(),
+                stderr: Vec::new(),
+                truncated: false,
+                error: None,
             },
             IpcMessage::ActionResult {
                 req_id: 7,

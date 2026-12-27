@@ -4,7 +4,12 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ai2pc_protocol::{ConfidentialityLevel, SceneGraph, SceneNode};
+use ai2pc_protocol::ipc::WaitPredicate;
+use ai2pc_protocol::keys::{
+    is_blocked_key, is_risky_key, resolve_canonical_key, vk_from_code, MOD_ALT, MOD_CTRL, MOD_META,
+    MOD_SHIFT,
+};
+use ai2pc_protocol::{ConfidentialityLevel, SceneGraph, SceneNode, Taint};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -12,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, PostMessageW, SM_CXSCREEN,
@@ -44,6 +49,16 @@ pub enum AgentAction {
     Click {
         target_id: u32,
     },
+    DoubleClick {
+        target_id: u32,
+    },
+    RightClick {
+        target_id: u32,
+    },
+    Drag {
+        target_id: u32,
+        to_target_id: u32,
+    },
     Type {
         target_id: u32,
         text: String,
@@ -54,7 +69,16 @@ pub enum AgentAction {
     },
     Key {
         target_id: u32,
-        vk: u16,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        key_code: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        hid_usage: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        vk: Option<u16>,
+        #[serde(default)]
+        modifiers: u8,
+        #[serde(default)]
+        is_hotkey: bool,
     },
     Focus {
         target_id: u32,
@@ -418,6 +442,212 @@ fn send_click_commit(x: i32, y: i32, vw: i32, vh: i32, move_first: bool) -> Resu
     Ok(())
 }
 
+fn send_right_click_commit(
+    x: i32,
+    y: i32,
+    vw: i32,
+    vh: i32,
+    move_first: bool,
+) -> Result<(), String> {
+    let (ax, ay) = to_absolute(x, y, vw, vh);
+    let mut events = Vec::with_capacity(3);
+    if move_first {
+        events.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    events.push(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: ax,
+                dy: ay,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_ABSOLUTE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    events.push(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: ax,
+                dy: ay,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_ABSOLUTE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent != events.len() as u32 {
+        return Err(windows::core::Error::from_win32().to_string());
+    }
+    Ok(())
+}
+
+fn send_mouse_btn(
+    x: i32,
+    y: i32,
+    vw: i32,
+    vh: i32,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> Result<(), String> {
+    let (ax, ay) = to_absolute(x, y, vw, vh);
+    let ev = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: ax,
+                dy: ay,
+                mouseData: 0,
+                dwFlags: flags | MOUSEEVENTF_ABSOLUTE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
+    if sent != 1 {
+        return Err(windows::core::Error::from_win32().to_string());
+    }
+    Ok(())
+}
+
+/// Drag from `from` to `to`, checking F12 on every micro-step and releasing on abort.
+pub fn direct_drag_checked(
+    from: (i32, i32),
+    to: (i32, i32),
+    vp: (i32, i32),
+    humanize: bool,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let (x1, y1) = from;
+    let (x2, y2) = to;
+    let (vw, vh) = vp;
+    check_stop(stop)?;
+    if humanize {
+        smooth_mouse_move_checked(x1, y1, vw, vh, stop)?;
+    } else {
+        send_mouse_btn(x1, y1, vw, vh, MOUSEEVENTF_MOVE)?;
+    }
+    check_stop(stop)?;
+    send_mouse_btn(x1, y1, vw, vh, MOUSEEVENTF_LEFTDOWN)?;
+    let steps = if humanize { 12usize } else { 4usize };
+    for i in 1..=steps {
+        if let Err(e) = check_stop(stop) {
+            let _ = send_mouse_btn(x1, y1, vw, vh, MOUSEEVENTF_LEFTUP);
+            return Err(e);
+        }
+        let t = i as f32 / steps as f32;
+        let cx = (x1 as f32 + (x2 - x1) as f32 * t).round() as i32;
+        let cy = (y1 as f32 + (y2 - y1) as f32 * t).round() as i32;
+        let _ = send_mouse_btn(cx, cy, vw, vh, MOUSEEVENTF_MOVE);
+        if humanize {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+    send_mouse_btn(x2, y2, vw, vh, MOUSEEVENTF_LEFTUP)
+}
+
+fn send_vk_event(vk: u16, key_up: bool) -> Result<(), String> {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let is_extended = matches!(
+        vk,
+        91 | 92 | 93 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 45 | 46 | 0xA3 | 0xA5
+    );
+    let mut flags = if is_extended {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let ev = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
+    if sent != 1 {
+        return Err(windows::core::Error::from_win32().to_string());
+    }
+    Ok(())
+}
+
+/// Send a canonical W3C/HID/legacy-VK key with optional modifier bitmask.
+/// Synthetic `F12` (`0x7B` / HID `0x45`) is unconditionally blocked.
+pub fn direct_key_combo_checked(
+    key_code: Option<&str>,
+    hid_usage: Option<u16>,
+    vk: Option<u16>,
+    modifiers: u8,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let resolved_code = resolve_canonical_key(key_code, hid_usage, vk);
+    if let Some(code) = resolved_code {
+        if is_blocked_key(code) {
+            return Err("ERR_BLOCKED_KEY: synthetic F12 is prohibited".to_string());
+        }
+    }
+    let target_vk = match resolved_code.and_then(vk_from_code).or(vk) {
+        Some(VK_F12) => return Err("ERR_BLOCKED_KEY: synthetic VK_F12 is prohibited".to_string()),
+        Some(v) => v,
+        None => return Err("ERR_INVALID_KEY: unrecognized key_code/hid_usage/vk".to_string()),
+    };
+    check_stop(stop)?;
+
+    let mut mods: Vec<u16> = Vec::with_capacity(4);
+    if (modifiers & MOD_CTRL) != 0 {
+        mods.push(0x11);
+    }
+    if (modifiers & MOD_ALT) != 0 {
+        mods.push(0x12);
+    }
+    if (modifiers & MOD_SHIFT) != 0 {
+        mods.push(0x10);
+    }
+    if (modifiers & MOD_META) != 0 {
+        mods.push(VK_LWIN);
+    }
+
+    for &m in &mods {
+        check_stop(stop)?;
+        send_vk_event(m, false)?;
+    }
+    let press_res = (|| -> Result<(), String> {
+        check_stop(stop)?;
+        send_vk_event(target_vk, false)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        send_vk_event(target_vk, true)
+    })();
+    for &m in mods.iter().rev() {
+        let _ = send_vk_event(m, true);
+    }
+    press_res
+}
+
 /// Type a UTF-16 string via `SendInput`, checking `stop` before every single code unit.
 pub fn direct_type_checked(text: &str, stop: &AtomicBool) -> Result<(), String> {
     for ch in text.encode_utf16() {
@@ -608,7 +838,7 @@ pub fn ghost_key(hwnd: HWND, vk: u16) -> Result<(), String> {
 
 pub struct IoBus {
     scene: Arc<Mutex<Option<SceneGraph>>>,
-    emergency_stopped: AtomicBool,
+    emergency_stopped: Arc<AtomicBool>,
     diff_deltas: AtomicU64,
     memory: Option<Arc<crate::memory::MemoryStore>>,
 }
@@ -623,7 +853,7 @@ impl IoBus {
     pub fn new() -> Self {
         Self {
             scene: Arc::new(Mutex::new(None)),
-            emergency_stopped: AtomicBool::new(false),
+            emergency_stopped: Arc::new(AtomicBool::new(false)),
             diff_deltas: AtomicU64::new(0),
             memory: None,
         }
@@ -632,10 +862,14 @@ impl IoBus {
     pub fn with_memory(memory: Arc<crate::memory::MemoryStore>) -> Self {
         Self {
             scene: Arc::new(Mutex::new(None)),
-            emergency_stopped: AtomicBool::new(false),
+            emergency_stopped: Arc::new(AtomicBool::new(false)),
             diff_deltas: AtomicU64::new(0),
             memory: Some(memory),
         }
+    }
+
+    pub fn emergency_stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.emergency_stopped)
     }
 
     pub fn trigger_emergency_stop(&self) {
@@ -661,6 +895,90 @@ impl IoBus {
 
     pub fn diff_delta_count(&self) -> u64 {
         self.diff_deltas.load(Ordering::Relaxed)
+    }
+
+    pub fn node_taint(&self, target_id: u32) -> Option<Taint> {
+        if target_id == 0 {
+            return None;
+        }
+        let guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = guard.as_ref()?;
+        let node = find_node(&scene.root, target_id)?;
+        Some(node.taint.unwrap_or_else(|| Taint::classify_node(node)))
+    }
+
+    /// Resolve a `CropQuery` against the live scene graph and check FIDES secret taint overlap.
+    /// Returns `(seq, desktop_rect, local_rect_u32, has_secret_overlap)`.
+    pub fn resolve_crop_rect(
+        &self,
+        target_id: Option<u32>,
+        rect: Option<[i32; 4]>,
+        expected_seq: Option<u64>,
+    ) -> Result<(u64, [i32; 4], [u32; 4], bool), String> {
+        let guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = guard
+            .as_ref()
+            .ok_or_else(|| "ERR_NO_SCENE: no active scene graph".to_string())?;
+        if let Some(exp) = expected_seq {
+            if scene.seq != exp {
+                return Err(format!(
+                    "ERR_STALE_SEQ: expected seq {exp}, current seq {}",
+                    scene.seq
+                ));
+            }
+        }
+
+        let raw_rect = if let Some(id) = target_id {
+            let node = find_node(&scene.root, id)
+                .ok_or_else(|| format!("Node {id} not found in scene graph"))?;
+            node.bounds
+        } else if let Some(rc) = rect {
+            rc
+        } else {
+            return Err("ERR_INVALID_CROP: requires target_id or rect".to_string());
+        };
+
+        let ox = scene.viewport.origin_x;
+        let oy = scene.viewport.origin_y;
+        let vw = scene.viewport.width as i32;
+        let vh = scene.viewport.height as i32;
+        let lx1 = (raw_rect[0].saturating_sub(ox)).clamp(0, vw);
+        let ly1 = (raw_rect[1].saturating_sub(oy)).clamp(0, vh);
+        let lx2 = (raw_rect[2].saturating_sub(ox)).clamp(0, vw);
+        let ly2 = (raw_rect[3].saturating_sub(oy)).clamp(0, vh);
+        if lx2 <= lx1 || ly2 <= ly1 {
+            return Err("ERR_INVALID_CROP: empty or out-of-viewport rect".to_string());
+        }
+
+        let desktop_rect = [ox + lx1, oy + ly1, ox + lx2, oy + ly2];
+        let local_rect = [lx1 as u32, ly1 as u32, lx2 as u32, ly2 as u32];
+        let has_secret = subtree_has_secret_overlap(&scene.root, desktop_rect);
+        Ok((scene.seq, desktop_rect, local_rect, has_secret))
+    }
+
+    /// Poll a batch step `wait_until` predicate until satisfied, timed out, or F12 stops us.
+    pub fn wait_for_predicate(&self, pred: &WaitPredicate, timeout_ms: u16) -> Result<(), String> {
+        if matches!(pred, WaitPredicate::None) {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(u64::from(timeout_ms.min(10_000)));
+        loop {
+            check_stop(&self.emergency_stopped)?;
+            let matched = {
+                let guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .is_some_and(|sg| eval_wait_predicate(sg, pred))
+            };
+            if matched {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("ERR_WAIT_TIMEOUT: wait_until predicate not satisfied".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
     }
 
     pub fn snapshot_target_state(&self, target_id: u32) -> (u64, Option<TargetSnapshot>) {
@@ -695,13 +1013,31 @@ impl IoBus {
 
     /// Check whether an action targets a secret or destructive element gated in `Assist` mode.
     pub fn risky_target_reason(&self, action: &AgentAction) -> Option<&'static str> {
-        if let AgentAction::Key { vk, .. } = action {
-            if matches!(*vk, VK_F12 | VK_DELETE | VK_F4 | VK_LWIN | VK_RWIN) {
+        if let AgentAction::Key {
+            key_code,
+            hid_usage,
+            vk,
+            modifiers,
+            ..
+        } = action
+        {
+            if let Some(code) = resolve_canonical_key(key_code.as_deref(), *hid_usage, *vk) {
+                if is_risky_key(code, *modifiers) {
+                    return Some(
+                        "ERR_RISKY_TARGET_DENIED: system/destructive key requires ACT mode",
+                    );
+                }
+            } else if vk
+                .is_some_and(|v| matches!(v, VK_F12 | VK_DELETE | VK_F4 | VK_LWIN | VK_RWIN))
+            {
                 return Some("ERR_RISKY_TARGET_DENIED: system/destructive key requires ACT mode");
             }
         }
         let target_id = match action {
             AgentAction::Click { target_id }
+            | AgentAction::DoubleClick { target_id }
+            | AgentAction::RightClick { target_id }
+            | AgentAction::Drag { target_id, .. }
             | AgentAction::Type { target_id, .. }
             | AgentAction::Scroll { target_id, .. }
             | AgentAction::Key { target_id, .. }
@@ -754,15 +1090,31 @@ impl IoBus {
         crate::capture::attach_interactive_desktop();
         let (action_name, target_id) = match &action {
             AgentAction::Click { target_id } => ("CLICK", *target_id),
+            AgentAction::DoubleClick { target_id } => ("DOUBLE_CLICK", *target_id),
+            AgentAction::RightClick { target_id } => ("RIGHT_CLICK", *target_id),
+            AgentAction::Drag { target_id, .. } => ("DRAG", *target_id),
             AgentAction::Type { target_id, .. } => ("TYPE", *target_id),
             AgentAction::Scroll { target_id, .. } => ("SCROLL", *target_id),
-            AgentAction::Key { target_id, .. } => ("KEY", *target_id),
+            AgentAction::Key {
+                target_id,
+                is_hotkey,
+                ..
+            } => (if *is_hotkey { "HOTKEY" } else { "KEY" }, *target_id),
             AgentAction::Focus { target_id } => ("FOCUS", *target_id),
             AgentAction::Learn { target_id, .. } => ("LEARN", *target_id),
         };
 
-        if let AgentAction::Key { vk, .. } = &action {
-            if *vk == VK_F12 {
+        if let AgentAction::Key {
+            key_code,
+            hid_usage,
+            vk,
+            ..
+        } = &action
+        {
+            let blocked = resolve_canonical_key(key_code.as_deref(), *hid_usage, *vk)
+                .is_some_and(is_blocked_key)
+                || *vk == Some(VK_F12);
+            if blocked {
                 return ActionResult {
                     action: action_name.to_string(),
                     route: RouteMode::Direct,
@@ -770,7 +1122,7 @@ impl IoBus {
                     coords: None,
                     ok: false,
                     simulated: opts.simulate_only,
-                    error: Some("ERR_BLOCKED_KEY: synthetic VK_F12 is prohibited".to_string()),
+                    error: Some("ERR_BLOCKED_KEY: synthetic F12 is prohibited".to_string()),
                 };
             }
         }
@@ -797,6 +1149,9 @@ impl IoBus {
         let require_target = matches!(
             action,
             AgentAction::Click { .. }
+                | AgentAction::DoubleClick { .. }
+                | AgentAction::RightClick { .. }
+                | AgentAction::Drag { .. }
                 | AgentAction::Scroll { .. }
                 | AgentAction::Focus { .. }
                 | AgentAction::Learn { .. }
@@ -967,6 +1322,89 @@ impl IoBus {
                     Err(format!("Node {target_id} not found in scene graph"))
                 }
             }
+            AgentAction::DoubleClick { .. } => {
+                if let Some((x, y)) = coords {
+                    atomic_click(x, y, vw, vh, false).and_then(|()| {
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                        check_stop(&self.emergency_stopped)?;
+                        send_click_commit(x, y, vw, vh, false)
+                    })
+                } else {
+                    Err(format!("Node {target_id} not found in scene graph"))
+                }
+            }
+            AgentAction::RightClick { .. } => {
+                if let Some((x, y)) = coords {
+                    if opts.humanize {
+                        if let Err(e) =
+                            smooth_mouse_move_checked(x, y, vw, vh, &self.emergency_stopped)
+                        {
+                            return ActionResult {
+                                action: action_name.to_string(),
+                                route,
+                                target_id,
+                                coords,
+                                ok: false,
+                                simulated: false,
+                                error: Some(e),
+                            };
+                        }
+                    }
+                    let scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+                    check_stop(&self.emergency_stopped).and_then(|()| {
+                        let (fresh_coords, (fvw, fvh)) = verify_scene_preconditions(
+                            scene_guard.as_ref(),
+                            target_id,
+                            true,
+                            opts.expected_seq,
+                            opts.expected_dhash,
+                        )?;
+                        let (fx, fy) =
+                            fresh_coords.ok_or_else(|| format!("Node {target_id} not found"))?;
+                        send_right_click_commit(fx, fy, fvw, fvh, !opts.humanize)
+                    })
+                } else {
+                    Err(format!("Node {target_id} not found in scene graph"))
+                }
+            }
+            AgentAction::Drag { to_target_id, .. } => {
+                let dest = {
+                    let scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+                    scene_guard
+                        .as_ref()
+                        .and_then(|sg| resolve_coords(sg, to_target_id))
+                };
+                match (coords, dest) {
+                    (Some((x1, y1)), Some((x2, y2))) => {
+                        let pre = {
+                            let scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+                            check_stop(&self.emergency_stopped).and_then(|()| {
+                                verify_scene_preconditions(
+                                    scene_guard.as_ref(),
+                                    target_id,
+                                    true,
+                                    opts.expected_seq,
+                                    opts.expected_dhash,
+                                )
+                                .map(|_| ())
+                            })
+                        };
+                        pre.and_then(|()| {
+                            direct_drag_checked(
+                                (x1, y1),
+                                (x2, y2),
+                                (vw, vh),
+                                opts.humanize,
+                                &self.emergency_stopped,
+                            )
+                        })
+                    }
+                    (None, _) => Err(format!("Node {target_id} not found in scene graph")),
+                    (_, None) => Err(format!(
+                        "Drag destination node {to_target_id} not found in scene graph"
+                    )),
+                }
+            }
             AgentAction::Focus { .. } => {
                 if let Some((x, y)) = coords {
                     atomic_click(x, y, vw, vh, false)
@@ -1038,7 +1476,13 @@ impl IoBus {
                     direct_scroll_checked(fx, fy, delta_y, fvw, fvh, &self.emergency_stopped)
                 })
             }
-            AgentAction::Key { vk, .. } => {
+            AgentAction::Key {
+                key_code,
+                hid_usage,
+                vk,
+                modifiers,
+                ..
+            } => {
                 let pre = {
                     let scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
                     check_stop(&self.emergency_stopped).and_then(|()| {
@@ -1052,7 +1496,15 @@ impl IoBus {
                         .map(|_| ())
                     })
                 };
-                pre.and_then(|()| direct_key_checked(vk, &self.emergency_stopped))
+                pre.and_then(|()| {
+                    direct_key_combo_checked(
+                        key_code.as_deref(),
+                        hid_usage,
+                        vk,
+                        modifiers,
+                        &self.emergency_stopped,
+                    )
+                })
             }
             AgentAction::Learn { .. } => unreachable!(),
         };
@@ -1066,5 +1518,42 @@ impl IoBus {
             simulated: false,
             error: result.err(),
         }
+    }
+}
+
+fn rects_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn subtree_has_secret_overlap(node: &SceneNode, rect: [i32; 4]) -> bool {
+    if node.id != 0 && rects_overlap(node.bounds, rect) {
+        let taint = node.taint.unwrap_or_else(|| Taint::classify_node(node));
+        if taint.confidentiality == ConfidentialityLevel::Secret {
+            return true;
+        }
+    }
+    node.children
+        .iter()
+        .any(|c| subtree_has_secret_overlap(c, rect))
+}
+
+fn eval_wait_predicate(sg: &SceneGraph, pred: &WaitPredicate) -> bool {
+    match pred {
+        WaitPredicate::None => true,
+        WaitPredicate::NodeExists { target_id } => find_node(&sg.root, *target_id).is_some(),
+        WaitPredicate::NodeGone { target_id } => find_node(&sg.root, *target_id).is_none(),
+        WaitPredicate::LabelContains { target_id, text } => find_node(&sg.root, *target_id)
+            .and_then(|n| n.label.as_deref())
+            .is_some_and(|l| l.contains(text.as_str())),
+        WaitPredicate::ValueEquals { target_id, text } => find_node(&sg.root, *target_id)
+            .and_then(|n| n.value.as_deref())
+            .is_some_and(|v| v == text.as_str()),
+        WaitPredicate::SeqChanged { min_seq } => sg.seq >= *min_seq,
+        WaitPredicate::DhashChanged {
+            target_id,
+            prev_dhash,
+        } => find_node(&sg.root, *target_id)
+            .and_then(|n| parse_phash(n.phash.as_deref()))
+            .is_some_and(|h| h != *prev_dhash),
     }
 }

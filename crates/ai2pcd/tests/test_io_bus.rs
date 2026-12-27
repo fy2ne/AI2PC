@@ -79,10 +79,28 @@ fn test_vk_f12_synthetic_blocked() {
     let bus = IoBus::new();
     let res = bus.dispatch(AgentAction::Key {
         target_id: 0,
-        vk: VK_F12,
+        key_code: Some("F12".into()),
+        hid_usage: None,
+        vk: Some(VK_F12),
+        modifiers: 0,
+        is_hotkey: false,
     });
     assert!(!res.ok);
     assert!(res.error.unwrap_or_default().contains("ERR_BLOCKED_KEY"));
+
+    let res_hid = bus.dispatch(AgentAction::Key {
+        target_id: 0,
+        key_code: None,
+        hid_usage: Some(0x45),
+        vk: None,
+        modifiers: 0,
+        is_hotkey: false,
+    });
+    assert!(!res_hid.ok);
+    assert!(res_hid
+        .error
+        .unwrap_or_default()
+        .contains("ERR_BLOCKED_KEY"));
 }
 
 #[test]
@@ -167,10 +185,14 @@ fn test_agent_action_json_serialization() {
 
     let key = serde_json::to_string(&AgentAction::Key {
         target_id: 1,
-        vk: 0x0D,
+        key_code: Some("Enter".into()),
+        hid_usage: Some(0x28),
+        vk: Some(0x0D),
+        modifiers: 0,
+        is_hotkey: false,
     })
     .unwrap();
-    assert!(key.contains("\"KEY\"") && key.contains("13"));
+    assert!(key.contains("\"KEY\"") && key.contains("Enter"));
 }
 
 #[test]
@@ -188,6 +210,10 @@ fn test_ipc_action_and_result_roundtrip() {
         expected_dhash: Some(42),
         humanize: Some(false),
         verify_ms: Some(100),
+        key_code: None,
+        hid_usage: None,
+        modifiers: None,
+        to_target_id: None,
     };
     let json = serde_json::to_string(&msg).unwrap();
     let decoded: IpcMessage = serde_json::from_str(&json).unwrap();

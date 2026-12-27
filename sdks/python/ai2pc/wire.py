@@ -30,10 +30,20 @@ from .types import (
     DIRTY_VALUE,
     DIRTY_VELOCITY,
     Action,
+    ActionBatch,
+    ActionBatchResult,
     ActionResult,
+    ActionStep,
     ActionVerified,
+    BatchStepResult,
     CapabilityMode,
+    ChannelCmd,
+    ChannelKind,
+    ChannelResult,
     ConfidentialityLevel,
+    CropFormat,
+    CropQuery,
+    CropResult,
     DiffFrame,
     Handshake,
     HandshakeAck,
@@ -51,7 +61,9 @@ from .types import (
     SceneNode,
     Taint,
     UpdateMutation,
+    VALID_MODIFIERS,
     Viewport,
+    WaitPredicate,
     message_from_dict,
     message_to_dict,
 )
@@ -66,6 +78,10 @@ MAX_STRING_POOL = 16_384
 MAX_DECODED_BYTES = 32 * 1024 * 1024
 MAX_MUTATIONS = 65_536
 MAX_CAPABILITIES = 256
+MAX_BATCH_STEPS = 64
+MAX_CROP_BYTES = 4 * 1024 * 1024
+MAX_CHANNEL_ARGS = 64
+MAX_CHANNEL_OUTPUT_BYTES = 1 * 1024 * 1024
 
 _KIND_HANDSHAKE = 1
 _KIND_HANDSHAKE_ACK = 2
@@ -75,6 +91,12 @@ _KIND_ACTION = 5
 _KIND_ACTION_RESULT = 6
 _KIND_ACTION_VERIFIED = 7
 _KIND_HEARTBEAT = 8
+_KIND_ACTION_BATCH = 9
+_KIND_ACTION_BATCH_RESULT = 10
+_KIND_CROP_QUERY = 11
+_KIND_CROP_RESULT = 12
+_KIND_CHANNEL_CMD = 13
+_KIND_CHANNEL_RESULT = 14
 
 _MUT_INSERT = 1
 _MUT_REMOVE = 2
@@ -82,12 +104,33 @@ _MUT_UPDATE = 3
 _MUT_REPARENT = 4
 _MUT_MOVE_BATCH = 5
 
+_WAIT_NONE = 0
+_WAIT_NODE_EXISTS = 1
+_WAIT_NODE_GONE = 2
+_WAIT_LABEL_CONTAINS = 3
+_WAIT_VALUE_EQUALS = 4
+_WAIT_SEQ_CHANGED = 5
+_WAIT_DHASH_CHANGED = 6
+
 _VALID_HANDSHAKE_FLAGS = 0b0000_0011
 _VALID_DIFF_META_FLAGS = 0b0000_0011
-_VALID_ACTION_FLAGS = (1 << 9) - 1
+_VALID_ACTION_FLAGS = (1 << 13) - 1
+_VALID_STEP_FLAGS = (1 << 15) - 1
+_VALID_BATCH_FLAGS = 0b0000_0111
+_VALID_CROP_QUERY_FLAGS = 0b0000_1111
+_VALID_CHANNEL_CMD_FLAGS = 0b0011_1111
 _VALID_STATE_BITS = (1 << 15) - 1
 _VALID_DIRTY_MASK = (1 << 18) - 1
 _NONE_STR_IDX = 0xFFFF_FFFF
+
+_CROP_FMT_TO_U8 = {CropFormat.BGRA8: 0, CropFormat.RGBA8: 1}
+_U8_TO_CROP_FMT = {v: k for k, v in _CROP_FMT_TO_U8.items()}
+_CHAN_KIND_TO_U8 = {
+    ChannelKind.EXEC_READ: 0,
+    ChannelKind.EXEC_WRITE: 1,
+    ChannelKind.FS_READ: 2,
+}
+_U8_TO_CHAN_KIND = {v: k for k, v in _CHAN_KIND_TO_U8.items()}
 
 _MODE_TO_U8 = {
     CapabilityMode.OBSERVE: 0,
@@ -165,6 +208,104 @@ def _put_viewport(out: bytearray, vp: Viewport) -> None:
 def _put_taint(out: bytearray, t: Taint) -> None:
     out.append(_INTEGRITY_TO_U8[t.integrity])
     out.append(_CONF_TO_U8[t.confidentiality])
+
+
+def _put_wait_predicate(out: bytearray, pred: WaitPredicate) -> None:
+    k = pred.kind
+    if k == "NONE":
+        out.append(_WAIT_NONE)
+    elif k == "NODE_EXISTS":
+        out.append(_WAIT_NODE_EXISTS)
+        _put_u32(out, int(pred.target_id or 0))
+    elif k == "NODE_GONE":
+        out.append(_WAIT_NODE_GONE)
+        _put_u32(out, int(pred.target_id or 0))
+    elif k == "LABEL_CONTAINS":
+        out.append(_WAIT_LABEL_CONTAINS)
+        _put_u32(out, int(pred.target_id or 0))
+        _put_str(out, pred.text or "")
+    elif k == "VALUE_EQUALS":
+        out.append(_WAIT_VALUE_EQUALS)
+        _put_u32(out, int(pred.target_id or 0))
+        _put_str(out, pred.text or "")
+    elif k == "SEQ_CHANGED":
+        out.append(_WAIT_SEQ_CHANGED)
+        out += struct.pack("<Q", int(pred.min_seq or 0))
+    elif k == "DHASH_CHANGED":
+        out.append(_WAIT_DHASH_CHANGED)
+        _put_u32(out, int(pred.target_id or 0))
+        out += struct.pack("<Q", int(pred.prev_dhash or 0))
+    else:
+        raise WireError(f"invalid wait predicate kind: {k!r}")
+
+
+def _put_action_step(out: bytearray, s: ActionStep) -> None:
+    if s.modifiers is not None and (s.modifiers & ~VALID_MODIFIERS) != 0:
+        raise WireError("unknown modifier flag bits")
+    _put_str(out, s.action)
+    _put_u32(out, s.target_id)
+    flags = 0
+    if s.text is not None:
+        flags |= 1 << 0
+    if s.delta_y is not None:
+        flags |= 1 << 1
+    if s.vk is not None:
+        flags |= 1 << 2
+    if s.label is not None:
+        flags |= 1 << 3
+    if s.action_result is not None:
+        flags |= 1 << 4
+    if s.expected_seq is not None:
+        flags |= 1 << 5
+    if s.expected_dhash is not None:
+        flags |= 1 << 6
+    if s.humanize is not None:
+        flags |= 1 << 7
+    if s.verify_ms is not None:
+        flags |= 1 << 8
+    if s.key_code is not None:
+        flags |= 1 << 9
+    if s.hid_usage is not None:
+        flags |= 1 << 10
+    if s.modifiers is not None:
+        flags |= 1 << 11
+    if s.to_target_id is not None:
+        flags |= 1 << 12
+    if s.wait_until is not None:
+        flags |= 1 << 13
+    if s.wait_timeout_ms is not None:
+        flags |= 1 << 14
+    out += struct.pack("<H", flags)
+    if s.text is not None:
+        _put_str(out, s.text)
+    if s.delta_y is not None:
+        out += struct.pack("<i", s.delta_y)
+    if s.vk is not None:
+        out += struct.pack("<H", s.vk)
+    if s.label is not None:
+        _put_str(out, s.label)
+    if s.action_result is not None:
+        _put_str(out, s.action_result)
+    if s.expected_seq is not None:
+        out += struct.pack("<Q", s.expected_seq)
+    if s.expected_dhash is not None:
+        out += struct.pack("<Q", s.expected_dhash)
+    if s.humanize is not None:
+        out.append(1 if s.humanize else 0)
+    if s.verify_ms is not None:
+        out += struct.pack("<H", s.verify_ms)
+    if s.key_code is not None:
+        _put_str(out, s.key_code)
+    if s.hid_usage is not None:
+        out += struct.pack("<H", s.hid_usage)
+    if s.modifiers is not None:
+        out.append(s.modifiers)
+    if s.to_target_id is not None:
+        _put_u32(out, s.to_target_id)
+    if s.wait_until is not None:
+        _put_wait_predicate(out, s.wait_until)
+    if s.wait_timeout_ms is not None:
+        out += struct.pack("<H", s.wait_timeout_ms)
 
 
 def _pack_opt_bool_bits(bits: int, shift: int, v: Optional[bool]) -> int:
@@ -436,6 +577,8 @@ def encode_ipc_binary(msg: IpcMessage) -> bytes:
     elif isinstance(msg, Heartbeat):
         out += struct.pack("<BHQQ", _KIND_HEARTBEAT, 0, msg.seq, msg.timestamp_us)
     elif isinstance(msg, Action):
+        if msg.modifiers is not None and (msg.modifiers & ~VALID_MODIFIERS) != 0:
+            raise WireError("unknown modifier flag bits")
         out += struct.pack("<BHQ", _KIND_ACTION, 0, msg.req_id)
         _put_str(out, msg.action)
         _put_u32(out, msg.target_id)
@@ -458,6 +601,14 @@ def encode_ipc_binary(msg: IpcMessage) -> bytes:
             flags |= 1 << 7
         if msg.verify_ms is not None:
             flags |= 1 << 8
+        if msg.key_code is not None:
+            flags |= 1 << 9
+        if msg.hid_usage is not None:
+            flags |= 1 << 10
+        if msg.modifiers is not None:
+            flags |= 1 << 11
+        if msg.to_target_id is not None:
+            flags |= 1 << 12
         out += struct.pack("<H", flags)
         if msg.text is not None:
             _put_str(out, msg.text)
@@ -477,6 +628,149 @@ def encode_ipc_binary(msg: IpcMessage) -> bytes:
             out.append(1 if msg.humanize else 0)
         if msg.verify_ms is not None:
             out += struct.pack("<H", msg.verify_ms)
+        if msg.key_code is not None:
+            _put_str(out, msg.key_code)
+        if msg.hid_usage is not None:
+            out += struct.pack("<H", msg.hid_usage)
+        if msg.modifiers is not None:
+            out.append(msg.modifiers)
+        if msg.to_target_id is not None:
+            _put_u32(out, msg.to_target_id)
+    elif isinstance(msg, ActionBatch):
+        if len(msg.steps) == 0 or len(msg.steps) > MAX_BATCH_STEPS:
+            raise WireError("batch steps must be in 1..=MAX_BATCH_STEPS")
+        out += struct.pack("<BHQ", _KIND_ACTION_BATCH, 0, msg.req_id)
+        flags = 0
+        if msg.stop_on_error:
+            flags |= 1 << 0
+        if msg.stop_on_dhash_drift:
+            flags |= 1 << 1
+        if msg.expected_seq is not None:
+            flags |= 1 << 2
+        out.append(flags)
+        if msg.expected_seq is not None:
+            out += struct.pack("<Q", msg.expected_seq)
+        out.append(len(msg.steps))
+        for step in msg.steps:
+            _put_action_step(out, step)
+    elif isinstance(msg, ActionBatchResult):
+        if len(msg.results) > MAX_BATCH_STEPS:
+            raise WireError("batch results exceed MAX_BATCH_STEPS")
+        out += struct.pack("<BHQBHBB", _KIND_ACTION_BATCH_RESULT, 0, msg.req_id, 1 if msg.ok else 0, msg.completed, 1 if msg.simulated else 0, len(msg.results))
+        for r in msg.results:
+            out += struct.pack("<H", r.index)
+            _put_str(out, r.action)
+            _put_u32(out, r.target_id)
+            _put_str(out, r.route)
+            out.append(1 if r.ok else 0)
+            out.append(1 if r.simulated else 0)
+            _put_opt_str(out, r.error)
+        _put_opt_str(out, msg.error)
+    elif isinstance(msg, CropQuery):
+        if msg.target_dpi is not None and (not math.isfinite(msg.target_dpi) or msg.target_dpi <= 0.0 or msg.target_dpi > 4.0):
+            raise WireError("invalid crop target_dpi")
+        out += struct.pack("<BHQ", _KIND_CROP_QUERY, 0, msg.req_id)
+        flags = 0
+        if msg.target_id is not None:
+            flags |= 1 << 0
+        if msg.rect is not None:
+            flags |= 1 << 1
+        if msg.target_dpi is not None:
+            flags |= 1 << 2
+        if msg.expected_seq is not None:
+            flags |= 1 << 3
+        out.append(flags)
+        if msg.target_id is not None:
+            _put_u32(out, msg.target_id)
+        if msg.rect is not None:
+            out += struct.pack("<4i", msg.rect[0], msg.rect[1], msg.rect[2], msg.rect[3])
+        if msg.target_dpi is not None:
+            out += struct.pack("<f", msg.target_dpi)
+        if msg.expected_seq is not None:
+            out += struct.pack("<Q", msg.expected_seq)
+        out.append(_CROP_FMT_TO_U8[msg.format])
+    elif isinstance(msg, CropResult):
+        if len(msg.pixels) > MAX_CROP_BYTES:
+            raise WireError("crop pixels exceed MAX_CROP_BYTES")
+        if msg.ok:
+            if len(msg.pixels) != msg.width * msg.height * 4:
+                raise WireError("crop pixels length does not match width*height*4")
+        elif len(msg.pixels) != 0:
+            raise WireError("failed crop must have empty pixels")
+        out += struct.pack(
+            "<BHQBQ4iIIBB",
+            _KIND_CROP_RESULT,
+            0,
+            msg.req_id,
+            1 if msg.ok else 0,
+            msg.seq,
+            msg.rect[0],
+            msg.rect[1],
+            msg.rect[2],
+            msg.rect[3],
+            msg.width,
+            msg.height,
+            _CROP_FMT_TO_U8[msg.format],
+            1 if msg.zero_copy else 0,
+        )
+        _put_u32(out, len(msg.pixels))
+        out += msg.pixels
+        _put_opt_str(out, msg.error)
+    elif isinstance(msg, ChannelCmd):
+        if len(msg.args) > MAX_CHANNEL_ARGS:
+            raise WireError("channel args exceed MAX_CHANNEL_ARGS")
+        out += struct.pack("<BHQB", _KIND_CHANNEL_CMD, 0, msg.req_id, _CHAN_KIND_TO_U8[msg.kind])
+        flags = 0
+        if msg.program is not None:
+            flags |= 1 << 0
+        if msg.path is not None:
+            flags |= 1 << 1
+        if msg.max_bytes is not None:
+            flags |= 1 << 2
+        if msg.timeout_ms is not None:
+            flags |= 1 << 3
+        if msg.source_node_id is not None:
+            flags |= 1 << 4
+        if msg.taint is not None:
+            flags |= 1 << 5
+        out.append(flags)
+        if msg.program is not None:
+            _put_str(out, msg.program)
+        _put_u32(out, len(msg.args))
+        for a in msg.args:
+            _put_str(out, a)
+        if msg.path is not None:
+            _put_str(out, msg.path)
+        if msg.max_bytes is not None:
+            _put_u32(out, msg.max_bytes)
+        if msg.timeout_ms is not None:
+            out += struct.pack("<H", msg.timeout_ms)
+        if msg.source_node_id is not None:
+            _put_u32(out, msg.source_node_id)
+        if msg.taint is not None:
+            _put_taint(out, msg.taint)
+    elif isinstance(msg, ChannelResult):
+        if len(msg.stdout) > MAX_CHANNEL_OUTPUT_BYTES or len(msg.stderr) > MAX_CHANNEL_OUTPUT_BYTES:
+            raise WireError("channel output exceeds MAX_CHANNEL_OUTPUT_BYTES")
+        out += struct.pack(
+            "<BHQBBB",
+            _KIND_CHANNEL_RESULT,
+            0,
+            msg.req_id,
+            _CHAN_KIND_TO_U8[msg.kind],
+            1 if msg.ok else 0,
+            1 if msg.simulated else 0,
+        )
+        if msg.exit_code is not None:
+            out += struct.pack("<Bi", 1, msg.exit_code)
+        else:
+            out.append(0)
+        _put_u32(out, len(msg.stdout))
+        out += msg.stdout
+        _put_u32(out, len(msg.stderr))
+        out += msg.stderr
+        out.append(1 if msg.truncated else 0)
+        _put_opt_str(out, msg.error)
     elif isinstance(msg, ActionResult):
         out += struct.pack("<BHQ", _KIND_ACTION_RESULT, 0, msg.req_id)
         _put_str(out, msg.action)
@@ -769,6 +1063,69 @@ class _Reader:
                 raise WireError(f"invalid taint tag: {tag}")
         return patch
 
+    def get_wait_predicate(self) -> WaitPredicate:
+        tag = self.get_u8()
+        if tag == _WAIT_NONE:
+            return WaitPredicate(kind="NONE")
+        if tag == _WAIT_NODE_EXISTS:
+            return WaitPredicate(kind="NODE_EXISTS", target_id=self.get_u32())
+        if tag == _WAIT_NODE_GONE:
+            return WaitPredicate(kind="NODE_GONE", target_id=self.get_u32())
+        if tag == _WAIT_LABEL_CONTAINS:
+            return WaitPredicate(kind="LABEL_CONTAINS", target_id=self.get_u32(), text=self.get_str())
+        if tag == _WAIT_VALUE_EQUALS:
+            return WaitPredicate(kind="VALUE_EQUALS", target_id=self.get_u32(), text=self.get_str())
+        if tag == _WAIT_SEQ_CHANGED:
+            return WaitPredicate(kind="SEQ_CHANGED", min_seq=self.get_u64())
+        if tag == _WAIT_DHASH_CHANGED:
+            return WaitPredicate(kind="DHASH_CHANGED", target_id=self.get_u32(), prev_dhash=self.get_u64())
+        raise WireError(f"invalid wait predicate tag: {tag}")
+
+    def get_action_step(self) -> ActionStep:
+        action = self.get_str()
+        target_id = self.get_u32()
+        flags = self.get_u16()
+        if (flags & ~_VALID_STEP_FLAGS) != 0:
+            raise WireError("unknown action step flag bits")
+        text = self.get_str() if (flags & (1 << 0)) else None
+        delta_y = self.get_i32() if (flags & (1 << 1)) else None
+        vk = self.get_u16() if (flags & (1 << 2)) else None
+        label = self.get_str() if (flags & (1 << 3)) else None
+        action_result = self.get_str() if (flags & (1 << 4)) else None
+        expected_seq = self.get_u64() if (flags & (1 << 5)) else None
+        expected_dhash = self.get_u64() if (flags & (1 << 6)) else None
+        humanize = self.get_bool() if (flags & (1 << 7)) else None
+        verify_ms = self.get_u16() if (flags & (1 << 8)) else None
+        key_code = self.get_str() if (flags & (1 << 9)) else None
+        hid_usage = self.get_u16() if (flags & (1 << 10)) else None
+        modifiers: Optional[int] = None
+        if flags & (1 << 11):
+            modifiers = self.get_u8()
+            if (modifiers & ~VALID_MODIFIERS) != 0:
+                raise WireError("unknown modifier flag bits")
+        to_target_id = self.get_u32() if (flags & (1 << 12)) else None
+        wait_until = self.get_wait_predicate() if (flags & (1 << 13)) else None
+        wait_timeout_ms = self.get_u16() if (flags & (1 << 14)) else None
+        return ActionStep(
+            action=action,
+            target_id=target_id,
+            text=text,
+            delta_y=delta_y,
+            vk=vk,
+            label=label,
+            action_result=action_result,
+            expected_seq=expected_seq,
+            expected_dhash=expected_dhash,
+            humanize=humanize,
+            verify_ms=verify_ms,
+            key_code=key_code,
+            hid_usage=hid_usage,
+            modifiers=modifiers,
+            to_target_id=to_target_id,
+            wait_until=wait_until,
+            wait_timeout_ms=wait_timeout_ms,
+        )
+
 
 def decode_ipc_binary(buf: bytes | bytearray | memoryview) -> IpcMessage:
     data = bytes(buf)
@@ -874,6 +1231,14 @@ def decode_ipc_binary(buf: bytes | bytearray | memoryview) -> IpcMessage:
         expected_dhash = r.get_u64() if (flags & (1 << 6)) else None
         humanize = r.get_bool() if (flags & (1 << 7)) else None
         verify_ms = r.get_u16() if (flags & (1 << 8)) else None
+        key_code = r.get_str() if (flags & (1 << 9)) else None
+        hid_usage = r.get_u16() if (flags & (1 << 10)) else None
+        modifiers: Optional[int] = None
+        if flags & (1 << 11):
+            modifiers = r.get_u8()
+            if (modifiers & ~VALID_MODIFIERS) != 0:
+                raise WireError("unknown modifier flag bits")
+        to_target_id = r.get_u32() if (flags & (1 << 12)) else None
         msg = Action(
             req_id=req_id,
             action=action,
@@ -887,6 +1252,180 @@ def decode_ipc_binary(buf: bytes | bytearray | memoryview) -> IpcMessage:
             expected_dhash=expected_dhash,
             humanize=humanize,
             verify_ms=verify_ms,
+            key_code=key_code,
+            hid_usage=hid_usage,
+            modifiers=modifiers,
+            to_target_id=to_target_id,
+        )
+    elif kind == _KIND_ACTION_BATCH:
+        req_id = r.get_u64()
+        flags = r.get_u8()
+        if (flags & ~_VALID_BATCH_FLAGS) != 0:
+            raise WireError("unknown batch flag bits")
+        stop_on_error = bool(flags & (1 << 0))
+        stop_on_dhash_drift = bool(flags & (1 << 1))
+        expected_seq = r.get_u64() if (flags & (1 << 2)) else None
+        count = r.get_u8()
+        if count == 0 or count > MAX_BATCH_STEPS:
+            raise WireError("batch steps must be in 1..=MAX_BATCH_STEPS")
+        steps = [r.get_action_step() for _ in range(count)]
+        msg = ActionBatch(
+            req_id=req_id,
+            stop_on_error=stop_on_error,
+            stop_on_dhash_drift=stop_on_dhash_drift,
+            expected_seq=expected_seq,
+            steps=steps,
+        )
+    elif kind == _KIND_ACTION_BATCH_RESULT:
+        req_id = r.get_u64()
+        ok = r.get_bool()
+        completed = r.get_u16()
+        simulated = r.get_bool()
+        count = r.get_u8()
+        if count > MAX_BATCH_STEPS:
+            raise WireError("batch results exceed MAX_BATCH_STEPS")
+        results: List[BatchStepResult] = []
+        for _ in range(count):
+            results.append(
+                BatchStepResult(
+                    index=r.get_u16(),
+                    action=r.get_str(),
+                    target_id=r.get_u32(),
+                    route=r.get_str(),
+                    ok=r.get_bool(),
+                    simulated=r.get_bool(),
+                    error=r.get_opt_str(),
+                )
+            )
+        msg = ActionBatchResult(
+            req_id=req_id,
+            ok=ok,
+            completed=completed,
+            simulated=simulated,
+            results=results,
+            error=r.get_opt_str(),
+        )
+    elif kind == _KIND_CROP_QUERY:
+        req_id = r.get_u64()
+        flags = r.get_u8()
+        if (flags & ~_VALID_CROP_QUERY_FLAGS) != 0:
+            raise WireError("unknown crop query flag bits")
+        target_id = r.get_u32() if (flags & (1 << 0)) else None
+        rect = list(struct.unpack("<4i", r.take(16))) if (flags & (1 << 1)) else None
+        target_dpi: Optional[float] = None
+        if flags & (1 << 2):
+            (target_dpi,) = struct.unpack("<f", r.take(4))
+            if not math.isfinite(target_dpi) or target_dpi <= 0.0 or target_dpi > 4.0:
+                raise WireError("invalid crop target_dpi")
+        expected_seq = r.get_u64() if (flags & (1 << 3)) else None
+        fmt = _U8_TO_CROP_FMT.get(r.get_u8())
+        if fmt is None:
+            raise WireError("invalid crop format")
+        msg = CropQuery(
+            req_id=req_id,
+            target_id=target_id,
+            rect=rect,
+            target_dpi=target_dpi,
+            expected_seq=expected_seq,
+            format=fmt,
+        )
+    elif kind == _KIND_CROP_RESULT:
+        req_id = r.get_u64()
+        ok = r.get_bool()
+        seq = r.get_u64()
+        rect = list(struct.unpack("<4i", r.take(16)))
+        width = r.get_u32()
+        height = r.get_u32()
+        fmt = _U8_TO_CROP_FMT.get(r.get_u8())
+        if fmt is None:
+            raise WireError("invalid crop format")
+        zero_copy = r.get_bool()
+        px_len = r.get_u32()
+        if px_len > MAX_CROP_BYTES:
+            raise WireError("crop pixels exceed MAX_CROP_BYTES")
+        if ok:
+            if px_len != width * height * 4:
+                raise WireError("crop pixels length does not match width*height*4")
+        elif px_len != 0:
+            raise WireError("failed crop must have empty pixels")
+        r.account_bytes(px_len)
+        pixels = r.take(px_len)
+        msg = CropResult(
+            req_id=req_id,
+            ok=ok,
+            seq=seq,
+            rect=rect,
+            width=width,
+            height=height,
+            format=fmt,
+            zero_copy=zero_copy,
+            pixels=pixels,
+            error=r.get_opt_str(),
+        )
+    elif kind == _KIND_CHANNEL_CMD:
+        req_id = r.get_u64()
+        ck = _U8_TO_CHAN_KIND.get(r.get_u8())
+        if ck is None:
+            raise WireError("invalid channel kind")
+        flags = r.get_u8()
+        if (flags & ~_VALID_CHANNEL_CMD_FLAGS) != 0:
+            raise WireError("unknown channel cmd flag bits")
+        program = r.get_str() if (flags & (1 << 0)) else None
+        arg_count = r.get_u32()
+        if arg_count > MAX_CHANNEL_ARGS:
+            raise WireError("channel args exceed MAX_CHANNEL_ARGS")
+        args = [r.get_str() for _ in range(arg_count)]
+        path = r.get_str() if (flags & (1 << 1)) else None
+        max_bytes = r.get_u32() if (flags & (1 << 2)) else None
+        timeout_ms = r.get_u16() if (flags & (1 << 3)) else None
+        source_node_id = r.get_u32() if (flags & (1 << 4)) else None
+        taint = r.get_taint() if (flags & (1 << 5)) else None
+        msg = ChannelCmd(
+            req_id=req_id,
+            kind=ck,
+            program=program,
+            args=args,
+            path=path,
+            max_bytes=max_bytes,
+            timeout_ms=timeout_ms,
+            source_node_id=source_node_id,
+            taint=taint,
+        )
+    elif kind == _KIND_CHANNEL_RESULT:
+        req_id = r.get_u64()
+        ck = _U8_TO_CHAN_KIND.get(r.get_u8())
+        if ck is None:
+            raise WireError("invalid channel kind")
+        ok = r.get_bool()
+        simulated = r.get_bool()
+        ec_tag = r.get_u8()
+        if ec_tag == 0:
+            exit_code = None
+        elif ec_tag == 1:
+            exit_code = r.get_i32()
+        else:
+            raise WireError(f"invalid exit_code tag: {ec_tag}")
+        out_len = r.get_u32()
+        if out_len > MAX_CHANNEL_OUTPUT_BYTES:
+            raise WireError("channel stdout exceeds MAX_CHANNEL_OUTPUT_BYTES")
+        r.account_bytes(out_len)
+        stdout = r.take(out_len)
+        err_len = r.get_u32()
+        if err_len > MAX_CHANNEL_OUTPUT_BYTES:
+            raise WireError("channel stderr exceeds MAX_CHANNEL_OUTPUT_BYTES")
+        r.account_bytes(err_len)
+        stderr = r.take(err_len)
+        truncated = r.get_bool()
+        msg = ChannelResult(
+            req_id=req_id,
+            kind=ck,
+            ok=ok,
+            simulated=simulated,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            truncated=truncated,
+            error=r.get_opt_str(),
         )
     elif kind == _KIND_ACTION_RESULT:
         msg = ActionResult(

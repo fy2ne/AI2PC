@@ -1,4 +1,5 @@
 mod capture;
+pub mod channel;
 pub mod cli;
 pub mod compute;
 pub mod io_bus;
@@ -234,6 +235,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             auth_token: session_token,
         },
     );
+    let (crop_tx, crop_rx) = std::sync::mpsc::sync_channel::<ipc::CropJob>(16);
+    ipc_server.set_crop_sender(crop_tx);
     if !is_once {
         ipc_server.start(Arc::clone(&io_bus));
     }
@@ -392,6 +395,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 attach_taint(&mut graph);
                 let sg_us = t_sg.elapsed().as_micros() as u64;
 
+                drain_crop_jobs(&crop_rx, &mut capture, cpu_bgra_cache.as_deref());
+
                 #[cfg(feature = "debug-dump")]
                 if is_once {
                     let dumped = capture::CapturedFrame {
@@ -495,6 +500,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                drain_crop_jobs(&crop_rx, &mut capture, None);
                 if !is_once {
                     ipc_server.broadcast(IpcMessage::Heartbeat {
                         seq: frame_count,
@@ -536,6 +542,27 @@ fn fg_title(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
     (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+fn drain_crop_jobs(
+    rx: &std::sync::mpsc::Receiver<ipc::CropJob>,
+    capture: &mut DesktopCapture,
+    last_cpu: Option<&[u8]>,
+) {
+    while let Ok(job) = rx.try_recv() {
+        let res = capture
+            .crop_region(job.local_rect, last_cpu)
+            .map(|(w, h, mut px, zero_copy)| {
+                if job.format == ai2pc_protocol::ipc::CropFormat::Rgba8 {
+                    for chunk in px.as_chunks_mut::<4>().0 {
+                        chunk.swap(0, 2);
+                    }
+                }
+                (w, h, px, zero_copy)
+            })
+            .map_err(|e| format!("ERR_CROP_FAILED: {e}"));
+        let _ = job.reply.try_send(res);
+    }
 }
 
 fn count_nodes(n: &ai2pc_protocol::SceneNode) -> usize {

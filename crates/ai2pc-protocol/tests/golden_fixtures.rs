@@ -13,6 +13,12 @@ const FIXTURES: &[&str] = &[
     "action_result",
     "action_verified",
     "heartbeat",
+    "action_batch",
+    "action_batch_result",
+    "crop_query",
+    "crop_result",
+    "channel_cmd",
+    "channel_result",
 ];
 
 #[test]

@@ -32,6 +32,12 @@ const FIXTURE_NAMES = [
   'action_result',
   'action_verified',
   'heartbeat',
+  'action_batch',
+  'action_batch_result',
+  'crop_query',
+  'crop_result',
+  'channel_cmd',
+  'channel_result',
 ] as const;
 
 describe('AI2PC/3.0 golden binary wire contract (Rust <-> TS)', () => {

@@ -1,0 +1,14 @@
+{
+  "type": "CROP_QUERY",
+  "req_id": 9,
+  "target_id": 16777217,
+  "rect": [
+    100,
+    120,
+    102,
+    122
+  ],
+  "target_dpi": 1.0,
+  "expected_seq": 43,
+  "format": "BGRA8"
+}
