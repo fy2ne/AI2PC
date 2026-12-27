@@ -1,22 +1,60 @@
 # AI2PC Benchmarks
 
-Reproducible hardware measurements recorded on a low-power baseline machine (**Intel(R) HD Graphics 4400**, DX11.1, Windows 10/11, release builds).
+Reproducible hardware measurements across two verified environments:
 
-AI2PC was formerly named **VACT**. The GPU, hierarchy, and diffing figures below are direct measurements from that baseline hardware run; codec payload sizes were captured on the pre-v3 (`b"VACT"` v2) wire format and will be updated when `AI2PC/3.0` (`b"A2PC"` v3) is re-profiled on hardware.
+1. **Linux (`v1.0.0`, Google Colab Pro):** Reproducible `3/3` run profile on `Linux 6.6.159+` (`x86_64`), Intel Xeon @ 2.00 GHz (2 vCPU), 12.67 GiB RAM, Tesla T4 (15,360 MiB), `rustc 1.100.1`, Python 3.13.18, and published `ai2pc==1.0.0` from PyPI.
+2. **Windows D3D11 Baseline (`Intel HD Graphics 4400`):** Direct3D 11 CS 5.0 GPU capture/perception measurements on low-power integrated graphics (`1920x1080`, Windows 10/11, release builds).
+
+AI2PC was formerly named **VACT**. Windows D3D11 GPU timings were captured directly on HD 4400 hardware; the `AI2PC/3.0` (`b"A2PC"` v3) wire codec and cross-language SDK benchmarks below were verified directly on `v1.0.0`.
 
 ## How to Run
 
 ```powershell
-# 1. Protocol, hierarchy, diffing, and binary wire codec (CPU)
+# 1. Core geometry, diffing, and AI2PC/3.0 binary wire codec (CPU)
 cargo run --release -p ai2pc-protocol --example bench_protocol
 
-# 2. Native Direct3D 11 CS 5.0 3-pass perception pipeline + GPU timestamps (1920x1080 x100)
+# 2. Native Direct3D 11 CS 5.0 3-pass perception pipeline + GPU timestamps (Windows, 1920x1080 x100)
 cargo run --release -p ai2pcd -- bench
+
+# 3. Full Linux + PyPI SDK streaming benchmark (local TCP smoke or Google Colab T4)
+python benchmarks/colab/ai2pc_linux_bench.py --smoke
+colab run --gpu T4 --timeout 240 benchmarks/colab/ai2pc_linux_bench.py
 ```
 
-## Measured Results (Intel HD Graphics 4400)
+---
 
-### GPU Perception Pipeline (`ai2pcd bench`)
+## Linux `v1.0.0` Benchmark Suite (`3/3` Reproducible Colab Runs)
+
+Verified across **3 fresh `--release` process invocations** after installing `ai2pc==1.0.0` from PyPI (`48/48` Linux pure-Rust tests pass, `10/10` PyPI Python SDK contract subtests pass in `0.08 s`).
+
+### Rust Protocol & Geometry (`bench_protocol`, Linux x86_64, 3/3 Runs)
+
+| Stage | Workload | Binary / Output | Run 1–3 p50 Range | p99 Range |
+|---|---|---|---|---|
+| `ai2pc_core::build_hierarchy` | 500 bounding boxes (`O(N log N)` sweep) | 500-node DAG | **206.7 – 219.7 µs** | 269.7 – 382.5 µs |
+| `StateTracker::process_frame` | 300 nodes, 10 changed | Minimal diff | **439.6 – 463.5 µs** | 556.1 – 970.5 µs |
+| `wire::encode_ipc_binary` (`Snapshot`) | 300 nodes (`AI2PC/3.0` `b"A2PC"` v3) | **22,554 B** (**45.0%** < 40,998 B JSON) | **64.1 – 67.4 µs** | — |
+| `wire::decode_ipc_binary` (`Snapshot`) | 300 nodes (`AI2PC/3.0` `b"A2PC"` v3) | **22,554 B** | **110.5 – 116.5 µs** | — |
+| `wire::encode_ipc_binary` (`Diff`) | 10 mutations (`AI2PC/3.0` `b"A2PC"` v3) | **289 B** (**72.2%** < 1,038 B JSON) | **0.4 µs** (400 ns) | — |
+| `wire::decode_ipc_binary` (`Diff`) | 10 mutations (`AI2PC/3.0` `b"A2PC"` v3) | **289 B** | **0.7 – 0.8 µs** | — |
+
+*(Note: Uncompressed 1080p BGRA RGBA bitmap is `8,294,400 B` vs `289 B` binary diff — **99.997% bandwidth reduction**.)*
+
+### Published PyPI Python SDK (`ai2pc==1.0.0`, POSIX Unix Domain Socket)
+
+End-to-end streaming benchmark over `/tmp/*.sock` using pure-stdlib `Ai2pcClient` (`codec="binary"`):
+
+| Benchmark | Workload | Observed Result |
+|---|---|---|
+| Live UDS `DiffFrame` streaming + hydration | 1,000 sequential binary frames (`300` nodes, `10` muts/frame) | **7,048.9 frames/sec** (`141.87 ms` total) · **127.4 µs p50** · `222.1 µs` p95 · `280.5 µs` p99 |
+| `StateManager` structural mutation stress | 10,000 frames / **40,000** `Insert`+`Reparent`+`MoveBatch`+`Remove` ops | **17,436.1 frames/sec** (`573.52 ms`, `0` errors) |
+| Live Linux capability & wire security assertions | `OBSERVE` denial, `PLAN` sim, stale `expected_seq`, invalid `ACT` token, legacy `VACT` header | **5 / 5** enforced |
+
+*(PyPI wire sample for `MoveBatch(9 ids) + Update(hovered)` diff: `88 B` binary vs `175 B` JSON, **49.7% smaller**.)*
+
+---
+
+## Windows Direct3D 11 GPU Perception (`Intel HD Graphics 4400`)
 
 3-pass HLSL Compute Shader 5.0 pipeline (`pass0_prep.hlsl` -> `pass1_edges.hlsl` -> `pass2_ccl.hlsl`) at **1920x1080** over 100 iterations (470 extracted `GpuBoxDesc` components):
 
@@ -27,25 +65,6 @@ cargo run --release -p ai2pcd -- bench
 | CPU-upload path (`cpu-upload`) | **7.82 ms p50** | 27.5 ms mean · 54.4 ms p99 (down from 114.8 ms p99) |
 | Previous `wgpu` baseline (64x64 passthrough) | **36.45 ms** | Fell back to OpenGL on HD 4400; removed |
 
-### Core Geometry & Binary Wire Codec (`bench_protocol`)
-
-| Stage | Workload | Mean | p50 | p99 |
-|---|---|---|---|---|
-| `ai2pc_core::build_hierarchy` | 500 boxes (`O(N log N)` sweep) | **304.0 µs** | **283.2 µs** | **743.7 µs** |
-| `StateTracker::process_frame` | 300 nodes, 10 changed | **2.32 ms** | **1.63 ms** | **12.97 ms** (down from 25.2 ms p50, **15.4x faster**) |
-| `wire::encode_ipc_binary` (Snapshot, v2 baseline) | 300 nodes | **81.1 µs** | **74.1 µs** | n/a |
-| `wire::decode_ipc_binary` (Snapshot, v2 baseline) | 300 nodes | **132.8 µs** | **121.8 µs** | n/a |
-| `wire::encode_ipc_binary` (Diff, v2 baseline) | 10 mutations | **0.5 µs** | **0.5 µs** | n/a |
-| `wire::decode_ipc_binary` (Diff, v2 baseline) | 10 mutations | **1.7 µs** | **1.5 µs** | n/a |
-
-### Wire Payload Sizes (Binary v2 Baseline vs JSON)
-
-| Frame Type | JSON | Binary (`v2` baseline) | Reduction |
-|---|---|---|---|
-| Full Snapshot (300 nodes) | 40,997 B | **22,553 B** | **45.0% smaller** |
-| Incremental Diff (10 mutations) | 1,038 B | **288 B** | **72.3% smaller** |
-| Uncompressed 1080p BGRA frame | 8,294,400 B | n/a | **99.996% smaller** (vs 288 B diff) |
-
 ## Next Optimization Target
 
-- **GPU Pass 2 (19.24 ms on Intel HD 4400):** `pass0 + pass1` run in **6.37 ms** total. Replacing the remaining per-pixel `cs_reduce_boxes` `InterlockedAdd` calls with full threadgroup parallel reduction in shared local memory is the target to bring total GPU frame time below 16.6 ms on older integrated graphics.
+- **GPU Pass 2 (19.24 ms on Intel HD 4400):** `pass0 + pass1` run in **6.37 ms** total. Replacing the remaining per-pixel `cs_reduce_boxes` `InterlockedAdd` calls with full multi-slot threadgroup parallel reduction in shared local memory (`V3-GPU-04`) is the next phase to bring total GPU frame time below 16.6 ms even on 12-year-old integrated graphics.

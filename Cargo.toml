@@ -12,7 +12,6 @@ edition      = "2021"
 authors      = ["fy2ne"]
 license      = "Apache-2.0"
 repository   = "https://github.com/fy2ne/AI2PC"
-homepage     = "https://github.com/fy2ne/AI2PC"
 
 [workspace.dependencies]
 log        = "0.4"
