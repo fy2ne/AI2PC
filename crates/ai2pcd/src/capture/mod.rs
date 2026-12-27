@@ -40,6 +40,7 @@
 //! frame. Allocating a 4K staging texture per frame would cost ~32 MB of VRAM
 //! churn per second and trigger the driver's allocator on every iteration.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use windows::{
@@ -47,12 +48,14 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, POINT},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_SRV_DIMENSION_TEXTURE2D},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
-                ID3D11Texture2D, D3D11_BIND_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG,
-                D3D11_MAP_READ, D3D11_RESOURCE_MISC_FLAG, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_STAGING,
+                ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_FLAG,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_MAP_READ, D3D11_RESOURCE_MISC_FLAG, D3D11_SDK_VERSION,
+                D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+                D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
             },
             Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
             Dxgi::{
@@ -127,6 +130,11 @@ pub struct DxgiCapture {
     /// CPU-readable staging texture. Same dimensions as the desktop.
     /// Allocated once; reused across all frames to avoid per-frame VRAM churn.
     staging: ID3D11Texture2D,
+    /// GPU-resident copy of the latest DXGI surface so `ReleaseFrame()` returns
+    /// promptly while `pass0` samples directly from VRAM with zero CPU upload.
+    gpu_tex: ID3D11Texture2D,
+    gpu_srv: ID3D11ShaderResourceView,
+    has_staging_copy: bool,
     width: u32,
     height: u32,
     origin: [i32; 2],
@@ -256,6 +264,39 @@ impl DxgiCapture {
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
             let staging = staging.unwrap();
 
+            let gpu_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut gpu_tex: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&gpu_desc, None, Some(&mut gpu_tex))?;
+            let gpu_tex = gpu_tex.unwrap();
+
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            let mut gpu_srv: Option<ID3D11ShaderResourceView> = None;
+            device.CreateShaderResourceView(&gpu_tex, Some(&srv_desc), Some(&mut gpu_srv))?;
+            let gpu_srv = gpu_srv.unwrap();
+
             log::info!("GPU adapter   : {}", adapter_name);
             log::info!("Output 0      : {}×{}  BGRA8", width, height);
 
@@ -264,6 +305,9 @@ impl DxgiCapture {
                 context,
                 duplication,
                 staging,
+                gpu_tex,
+                gpu_srv,
+                has_staging_copy: false,
                 width,
                 height,
                 origin,
@@ -367,6 +411,7 @@ impl DxgiCapture {
             }
 
             self.context.Unmap(&dst, 0);
+            self.has_staging_copy = true;
 
             Ok(CapturedFrame {
                 width: self.width,
@@ -374,6 +419,66 @@ impl DxgiCapture {
                 data,
                 capture_us: t0.elapsed().as_micros() as u64,
             })
+        }
+    }
+
+    /// Capture the next frame strictly inside VRAM (`gpu_tex`) and release DXGI immediately.
+    /// Call `readback_last_frame` only when CPU stages (OCR/color/memory) need pixel bytes.
+    pub fn capture_frame_vram(&mut self) -> Result<(u32, u32, ID3D11ShaderResourceView, u64)> {
+        let t0 = Instant::now();
+        unsafe {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            self.duplication
+                .AcquireNextFrame(33, &mut frame_info, &mut resource)?;
+            let resource = match resource {
+                Some(r) => r,
+                None => {
+                    let _ = self.duplication.ReleaseFrame();
+                    return Err(windows::core::Error::new(
+                        DXGI_ERROR_WAIT_TIMEOUT,
+                        "no surface",
+                    ));
+                }
+            };
+            let frame_tex: ID3D11Texture2D = resource.cast()?;
+            let dst: ID3D11Resource = self.gpu_tex.cast()?;
+            let src: ID3D11Resource = frame_tex.cast()?;
+            self.context.CopyResource(&dst, &src);
+            self.duplication.ReleaseFrame()?;
+            self.has_staging_copy = false;
+            Ok((
+                self.width,
+                self.height,
+                self.gpu_srv.clone(),
+                t0.elapsed().as_micros() as u64,
+            ))
+        }
+    }
+
+    /// Lazily stage `gpu_tex` to CPU RAM and return tightly packed BGRA8 pixels.
+    pub fn readback_last_frame(&mut self) -> Result<Vec<u8>> {
+        unsafe {
+            let dst: ID3D11Resource = self.staging.cast()?;
+            if !self.has_staging_copy {
+                let src: ID3D11Resource = self.gpu_tex.cast()?;
+                self.context.CopyResource(&dst, &src);
+                self.has_staging_copy = true;
+            }
+            let mut mapped = Default::default();
+            self.context
+                .Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let mut data = vec![0u8; w * h * 4];
+            let src_ptr = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h);
+            for row in 0..h {
+                data[row * w * 4..(row + 1) * w * 4]
+                    .copy_from_slice(&src_ptr[row * pitch..row * pitch + w * 4]);
+            }
+            self.context.Unmap(&dst, 0);
+            Ok(data)
         }
     }
 }
@@ -542,6 +647,40 @@ pub fn attach_interactive_desktop() {
     }
 }
 
+/// Captured frame backed either by a live D3D11 VRAM SRV (DXGI zero-copy) or CPU BGRA8 bytes.
+pub enum DesktopFrame {
+    Vram {
+        width: u32,
+        height: u32,
+        srv: ID3D11ShaderResourceView,
+        capture_us: u64,
+    },
+    Cpu(CapturedFrame),
+}
+
+impl DesktopFrame {
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Vram { width, .. } => *width,
+            Self::Cpu(f) => f.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Vram { height, .. } => *height,
+            Self::Cpu(f) => f.height,
+        }
+    }
+
+    pub fn capture_us(&self) -> u64 {
+        match self {
+            Self::Vram { capture_us, .. } => *capture_us,
+            Self::Cpu(f) => f.capture_us,
+        }
+    }
+}
+
 /// Unified desktop capture engine supporting hardware zero-copy DXGI with seamless GDI BitBlt fallback.
 pub enum DesktopCapture {
     Dxgi(DxgiCapture),
@@ -572,6 +711,48 @@ impl DesktopCapture {
         }
     }
 
+    pub fn capture_frame_prefer_vram(&mut self) -> Result<DesktopFrame> {
+        match self {
+            Self::Dxgi(dxgi) => match dxgi.capture_frame_vram() {
+                Ok((width, height, srv, capture_us)) => Ok(DesktopFrame::Vram {
+                    width,
+                    height,
+                    srv,
+                    capture_us,
+                }),
+                Err(e)
+                    if e.code() == DXGI_ERROR_WAIT_TIMEOUT
+                        || e.code() == DXGI_ERROR_ACCESS_LOST =>
+                {
+                    Err(e)
+                }
+                Err(e) => {
+                    log::warn!("DXGI VRAM capture failed ({e}). Switching to GDI BitBlt fallback.");
+                    let gdi = GdiCapture::new()?;
+                    let frame = gdi.capture_frame()?;
+                    *self = Self::Gdi(gdi);
+                    Ok(DesktopFrame::Cpu(frame))
+                }
+            },
+            Self::Gdi(gdi) => gdi.capture_frame().map(DesktopFrame::Cpu),
+        }
+    }
+
+    /// Borrow CPU BGRA8 bytes directly or trigger a one-time lazy readback from `gpu_tex`.
+    pub fn ensure_cpu_bgra<'a>(&mut self, frame: &'a DesktopFrame) -> Result<Cow<'a, [u8]>> {
+        match frame {
+            DesktopFrame::Cpu(f) => Ok(Cow::Borrowed(&f.data)),
+            DesktopFrame::Vram { .. } => match self {
+                Self::Dxgi(dxgi) => Ok(Cow::Owned(dxgi.readback_last_frame()?)),
+                Self::Gdi(_) => Err(windows::core::Error::new(
+                    windows::core::HRESULT(-1),
+                    "vram frame without dxgi capture",
+                )),
+            },
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn capture_frame(&mut self) -> Result<CapturedFrame> {
         match self {
             Self::Dxgi(dxgi) => match dxgi.capture_frame() {

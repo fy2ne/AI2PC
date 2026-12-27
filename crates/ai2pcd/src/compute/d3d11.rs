@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 const MAX_SLOTS: u32 = 1024;
+const ACCUM_STRIDE: u32 = 20;
 const OUT_UINTS: u32 = 4 + MAX_SLOTS * 16;
 
 #[repr(C)]
@@ -86,7 +87,7 @@ impl D3d11Pipeline {
         let (labels, _) = make_sbuf(device, hw * hh)?;
         let (slot_map, _) = make_sbuf(device, hw * hh)?;
         let (box_count, box_count_buf) = make_sbuf(device, 1)?;
-        let (box_accum, _) = make_sbuf(device, MAX_SLOTS * 16)?;
+        let (box_accum, _) = make_sbuf(device, MAX_SLOTS * ACCUM_STRIDE)?;
         let (out_uav, out_buf) = make_sbuf(device, OUT_UINTS)?;
 
         Ok(Self {
@@ -148,6 +149,11 @@ impl D3d11Pipeline {
     }
 
     /// Zero-copy execution directly on a VRAM texture already resident on the same ID3D11Device.
+    pub fn execute_vram_srv(&mut self, srv: &ID3D11ShaderResourceView) -> Result<Vec<GpuBoxDesc>> {
+        self.dispatch_with_srv(srv, None).map(|(boxes, _)| boxes)
+    }
+
+    /// Zero-copy execution with per-pass GPU timestamps on a VRAM SRV.
     pub fn execute_vram_srv_timed(
         &mut self,
         srv: &ID3D11ShaderResourceView,

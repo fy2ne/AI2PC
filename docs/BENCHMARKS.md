@@ -65,6 +65,23 @@ End-to-end streaming benchmark over `/tmp/*.sock` using pure-stdlib `Ai2pcClient
 | CPU-upload path (`cpu-upload`) | **7.82 ms p50** | 27.5 ms mean · 54.4 ms p99 (down from 114.8 ms p99) |
 | Previous `wgpu` baseline (64x64 passthrough) | **36.45 ms** | Fell back to OpenGL on HD 4400; removed |
 
+## Phase 1A Multi-Slot SLM Upgrade (`V3-GPU-04`, `3/3` Release Runs)
+
+Apples-to-apples comparison at **1920x1080** (`100` iterations, `20`-run GPU timestamp avg, `470` boxes, canonical F1 digest `0x4bd8efd74cc42e4f` bit-exact match) on the same Windows laptop GPU (dual-GPU system with `NVIDIA T1200 Laptop GPU` / `Intel(R) UHD Graphics`, D3D11 default adapter):
+
+| Metric (`3/3` runs) | Baseline `ff7280c` (1-slot) | Phase 1A (16-slot SLM + 64-bit `luma_sq`) | Change |
+|---|---|---|---|
+| `pass2` GPU avg | `3,779 – 4,036 µs` | **`2,659 – 2,975 µs`** | **-26% to -30% (1.36x–1.42x faster)** |
+| `total_gpu` avg | `4,744 – 5,062 µs` | **`3,654 – 4,046 µs`** | **-20% to -23%** |
+| `vram-srv` p50 | `5,358 – 5,419 µs` | **`4,201 – 4,360 µs`** | **-20% to -22%** |
+| `vram-srv` p99 | `5,996 – 6,912 µs` | **`4,869 – 6,430 µs`** | **-7% to -19%** |
+| `cpu-upload` mean | `6,942 – 7,201 µs` | **`5,773 – 6,211 µs`** | **-14% to -17%** |
+| `cpu-upload` p99 | `13,302 – 14,554 µs` | **`10,933 – 11,382 µs`** | **-18% to -22%** |
+
+*(Live `main.rs` also switched from CPU→GPU `upload_bgra` every frame to direct `DxgiCapture::capture_frame_vram` SRV binding. Z3 proof `H-005` in `.fy2/specs/ccl_slm_equiv.py` covers monoid equivalence, SLM bounds, 64-bit carry propagation, and Euclidean `div_u64_u32`.)*
+
 ## Next Optimization Target
 
-- **GPU Pass 2 (19.24 ms on Intel HD 4400):** `pass0 + pass1` run in **6.37 ms** total. Replacing the remaining per-pixel `cs_reduce_boxes` `InterlockedAdd` calls with full multi-slot threadgroup parallel reduction in shared local memory (`V3-GPU-04`) is the next phase to bring total GPU frame time below 16.6 ms even on 12-year-old integrated graphics.
+- **Deterministic >1,024-slot eviction:** `cs_assign_slots` currently drops components past `max_slots = 1024` in GPU atomic scheduling order (observed on dense `640x360` `8x8` stress grid `F2`).
+- **GPU-side swatch/color sampling:** Move color/memory swatch sampling onto GPU descriptors so static frames skip lazy CPU readback entirely.
+- **Historical Intel HD Graphics 4400 re-bench:** Re-measure the 16-slot SLM shader on HD 4400 hardware when available to compare against the `19.24 ms` `pass2` baseline above.

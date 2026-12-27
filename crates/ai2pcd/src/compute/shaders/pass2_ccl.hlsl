@@ -13,17 +13,22 @@ Texture2D<uint> mask_tex : register(t0);
 Texture2D<float4> half_feat : register(t1);
 Texture2D<float4> half_rgba : register(t2);
 
-RWStructuredBuffer<uint> labels : register(u0);
+globallycoherent RWStructuredBuffer<uint> labels : register(u0);
 RWStructuredBuffer<uint> slot_map : register(u1);
 RWStructuredBuffer<uint> box_count : register(u2);
 RWStructuredBuffer<uint> box_accum : register(u3);
 RWStructuredBuffer<uint> out_boxes : register(u4);
 
-// box_accum stride = 16 uints (64 bytes per slot)
+// box_accum stride = 20 uints (80 bytes per slot; 16-byte aligned)
 // [0] min_x, [1] min_y, [2] max_x, [3] max_y,
 // [4] count, [5] edge_hits, [6] motion_hits, [7] halo_hits,
-// [8] luma_sum, [9] luma_sq_sum, [10] r_sum, [11] g_sum,
-// [12] b_sum, [13] contrast_sum, [14] corner_hits, [15] is_edge_comp
+// [8] luma_sum, [9] luma_sq_lo, [10] r_sum, [11] g_sum,
+// [12] b_sum, [13] contrast_sum, [14] stat_cnt, [15] is_edge_comp,
+// [16] luma_sq_hi (exact carry bits for 64-bit sum of squared luma),
+// [17..19] reserved
+static const uint ACCUM_STRIDE = 20u;
+static const uint SLM_SLOTS = 16u;
+static const uint SLM_PROBES = 8u;
 
 // out_boxes layout:
 // index 0..3 = header [valid_count, 0, 0, 0]
@@ -165,12 +170,12 @@ void cs_assign_slots(uint3 dtid : SV_DispatchThreadID) {
         InterlockedAdd(box_count[0], 1u, slot);
         if (slot < max_slots) {
             slot_map[idx] = slot + 1u;
-            uint base = slot * 16u;
+            uint base = slot * ACCUM_STRIDE;
             box_accum[base + 0] = 0xFFFFu;
             box_accum[base + 1] = 0xFFFFu;
             box_accum[base + 2] = 0u;
             box_accum[base + 3] = 0u;
-            for (uint k = 4; k < 16; k++) {
+            for (uint k = 4; k < ACCUM_STRIDE; k++) {
                 box_accum[base + k] = 0u;
             }
             uint gy = idx / half_w;
@@ -184,46 +189,98 @@ void cs_assign_slots(uint3 dtid : SV_DispatchThreadID) {
     }
 }
 
-groupshared uint s_dom_slot;
-groupshared uint s_min_x;
-groupshared uint s_min_y;
-groupshared uint s_max_x;
-groupshared uint s_max_y;
-groupshared uint s_count;
-groupshared uint s_edge_hits;
-groupshared uint s_motion_hits;
-groupshared uint s_halo_hits;
-groupshared uint s_luma_sum;
-groupshared uint s_luma_sq;
-groupshared uint s_r_sum;
-groupshared uint s_g_sum;
-groupshared uint s_b_sum;
-groupshared uint s_contrast_sum;
-groupshared uint s_stat_cnt;
+void atomic_add_luma_sq(uint base, uint add_lo) {
+    if (add_lo == 0u) {
+        return;
+    }
+    uint orig;
+    InterlockedAdd(box_accum[base + 9], add_lo, orig);
+    // Exact unsigned 32-bit carry detection across linearized InterlockedAdd order.
+    if (orig + add_lo < orig) {
+        uint dummy;
+        InterlockedAdd(box_accum[base + 16], 1u, dummy);
+    }
+}
+
+uint div_u64_u32(uint hi, uint lo, uint denom) {
+    if (hi == 0u) {
+        return lo / denom;
+    }
+    uint q = 0u;
+    uint rem = hi;
+    [loop]
+    for (int bit = 31; bit >= 0; bit--) {
+        uint carry = (lo >> uint(bit)) & 1u;
+        bool ovf = (rem >= 0x80000000u);
+        rem = (rem << 1) | carry;
+        if (ovf || rem >= denom) {
+            rem -= denom;
+            q |= (1u << uint(bit));
+        }
+    }
+    return q;
+}
+
+// Multi-slot SLM hash table: 16 buckets x 16 uints = 1024 B groupshared (well inside 32 KB).
+// Max sampled pixels per 16x16 tile is 64 (64 * 255^2 = 4,161,600 << 2^32), so s_luma_sq
+// cannot overflow inside SLM; carry into box_accum[base + 16] occurs once on flush.
+groupshared uint s_key[SLM_SLOTS];
+groupshared uint s_min_x[SLM_SLOTS];
+groupshared uint s_min_y[SLM_SLOTS];
+groupshared uint s_max_x[SLM_SLOTS];
+groupshared uint s_max_y[SLM_SLOTS];
+groupshared uint s_count[SLM_SLOTS];
+groupshared uint s_edge_hits[SLM_SLOTS];
+groupshared uint s_motion_hits[SLM_SLOTS];
+groupshared uint s_halo_hits[SLM_SLOTS];
+groupshared uint s_luma_sum[SLM_SLOTS];
+groupshared uint s_luma_sq[SLM_SLOTS];
+groupshared uint s_r_sum[SLM_SLOTS];
+groupshared uint s_g_sum[SLM_SLOTS];
+groupshared uint s_b_sum[SLM_SLOTS];
+groupshared uint s_contrast_sum[SLM_SLOTS];
+groupshared uint s_stat_cnt[SLM_SLOTS];
+
+int slm_lookup_or_claim(uint sp1) {
+    uint start = (sp1 ^ (sp1 >> 4)) & (SLM_SLOTS - 1u);
+    [unroll]
+    for (uint p = 0u; p < SLM_PROBES; p++) {
+        uint idx = (start + p) & (SLM_SLOTS - 1u);
+        uint k = s_key[idx];
+        if (k == sp1) {
+            return int(idx);
+        }
+        if (k == 0u) {
+            uint prev;
+            InterlockedCompareExchange(s_key[idx], 0u, sp1, prev);
+            if (prev == 0u || prev == sp1) {
+                return int(idx);
+            }
+        }
+    }
+    return -1;
+}
 
 [numthreads(16, 16, 1)]
 void cs_reduce_boxes(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     uint tid = gtid.y * 16 + gtid.x;
-    if (tid == 0) {
-        uint cx = min(gid.x * 16 + 8, half_w - 1);
-        uint cy = min(gid.y * 16 + 8, half_h - 1);
-        uint croot = labels[cy * half_w + cx];
-        s_dom_slot = slot_map[croot];
-        s_min_x = 0xFFFFu;
-        s_min_y = 0xFFFFu;
-        s_max_x = 0u;
-        s_max_y = 0u;
-        s_count = 0u;
-        s_edge_hits = 0u;
-        s_motion_hits = 0u;
-        s_halo_hits = 0u;
-        s_luma_sum = 0u;
-        s_luma_sq = 0u;
-        s_r_sum = 0u;
-        s_g_sum = 0u;
-        s_b_sum = 0u;
-        s_contrast_sum = 0u;
-        s_stat_cnt = 0u;
+    if (tid < SLM_SLOTS) {
+        s_key[tid] = 0u;
+        s_min_x[tid] = 0xFFFFu;
+        s_min_y[tid] = 0xFFFFu;
+        s_max_x[tid] = 0u;
+        s_max_y[tid] = 0u;
+        s_count[tid] = 0u;
+        s_edge_hits[tid] = 0u;
+        s_motion_hits[tid] = 0u;
+        s_halo_hits[tid] = 0u;
+        s_luma_sum[tid] = 0u;
+        s_luma_sq[tid] = 0u;
+        s_r_sum[tid] = 0u;
+        s_g_sum[tid] = 0u;
+        s_b_sum[tid] = 0u;
+        s_contrast_sum[tid] = 0u;
+        s_stat_cnt[tid] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -249,27 +306,30 @@ void cs_reduce_boxes(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThre
                 b_byte = uint(rgba.b * 255.0 + 0.5) & 0xFFu;
             }
 
-            if (sp1 == s_dom_slot) {
+            int b = slm_lookup_or_claim(sp1);
+            if (b >= 0) {
+                uint bi = uint(b);
                 uint dummy;
-                if (dtid.x < s_min_x) InterlockedMin(s_min_x, dtid.x, dummy);
-                if (dtid.y < s_min_y) InterlockedMin(s_min_y, dtid.y, dummy);
-                if (dtid.x > s_max_x) InterlockedMax(s_max_x, dtid.x, dummy);
-                if (dtid.y > s_max_y) InterlockedMax(s_max_y, dtid.y, dummy);
-                InterlockedAdd(s_count, 1u, dummy);
-                if (is_edge != 0u) InterlockedAdd(s_edge_hits, 1u, dummy);
-                if (is_mot != 0u) InterlockedAdd(s_motion_hits, 1u, dummy);
-                if (is_halo != 0u) InterlockedAdd(s_halo_hits, 1u, dummy);
+                if (dtid.x < s_min_x[bi]) InterlockedMin(s_min_x[bi], dtid.x, dummy);
+                if (dtid.y < s_min_y[bi]) InterlockedMin(s_min_y[bi], dtid.y, dummy);
+                if (dtid.x > s_max_x[bi]) InterlockedMax(s_max_x[bi], dtid.x, dummy);
+                if (dtid.y > s_max_y[bi]) InterlockedMax(s_max_y[bi], dtid.y, dummy);
+                InterlockedAdd(s_count[bi], 1u, dummy);
+                if (is_edge != 0u) InterlockedAdd(s_edge_hits[bi], 1u, dummy);
+                if (is_mot != 0u) InterlockedAdd(s_motion_hits[bi], 1u, dummy);
+                if (is_halo != 0u) InterlockedAdd(s_halo_hits[bi], 1u, dummy);
                 if (sample_stats) {
-                    InterlockedAdd(s_stat_cnt, 1u, dummy);
-                    InterlockedAdd(s_luma_sum, l_byte, dummy);
-                    InterlockedAdd(s_luma_sq, l_byte * l_byte, dummy);
-                    InterlockedAdd(s_r_sum, r_byte, dummy);
-                    InterlockedAdd(s_g_sum, g_byte, dummy);
-                    InterlockedAdd(s_b_sum, b_byte, dummy);
-                    InterlockedAdd(s_contrast_sum, q_contrast, dummy);
+                    InterlockedAdd(s_stat_cnt[bi], 1u, dummy);
+                    InterlockedAdd(s_luma_sum[bi], l_byte, dummy);
+                    InterlockedAdd(s_luma_sq[bi], l_byte * l_byte, dummy);
+                    InterlockedAdd(s_r_sum[bi], r_byte, dummy);
+                    InterlockedAdd(s_g_sum[bi], g_byte, dummy);
+                    InterlockedAdd(s_b_sum[bi], b_byte, dummy);
+                    InterlockedAdd(s_contrast_sum[bi], q_contrast, dummy);
                 }
             } else {
-                uint base = (sp1 - 1u) * 16u;
+                // Rare spill when >SLM_PROBES collisions occur in a single 16x16 tile.
+                uint base = (sp1 - 1u) * ACCUM_STRIDE;
                 uint dummy;
                 if (dtid.x < box_accum[base + 0]) InterlockedMin(box_accum[base + 0], dtid.x, dummy);
                 if (dtid.y < box_accum[base + 1]) InterlockedMin(box_accum[base + 1], dtid.y, dummy);
@@ -282,7 +342,7 @@ void cs_reduce_boxes(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThre
                 if (sample_stats) {
                     InterlockedAdd(box_accum[base + 14], 1u, dummy);
                     InterlockedAdd(box_accum[base + 8], l_byte, dummy);
-                    InterlockedAdd(box_accum[base + 9], l_byte * l_byte, dummy);
+                    atomic_add_luma_sq(base, l_byte * l_byte);
                     InterlockedAdd(box_accum[base + 10], r_byte, dummy);
                     InterlockedAdd(box_accum[base + 11], g_byte, dummy);
                     InterlockedAdd(box_accum[base + 12], b_byte, dummy);
@@ -294,25 +354,29 @@ void cs_reduce_boxes(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThre
 
     GroupMemoryBarrierWithGroupSync();
 
-    if (tid == 0 && s_dom_slot != 0u && s_count > 0u) {
-        uint base = (s_dom_slot - 1u) * 16u;
-        uint dummy;
-        if (s_min_x < box_accum[base + 0]) InterlockedMin(box_accum[base + 0], s_min_x, dummy);
-        if (s_min_y < box_accum[base + 1]) InterlockedMin(box_accum[base + 1], s_min_y, dummy);
-        if (s_max_x > box_accum[base + 2]) InterlockedMax(box_accum[base + 2], s_max_x, dummy);
-        if (s_max_y > box_accum[base + 3]) InterlockedMax(box_accum[base + 3], s_max_y, dummy);
-        InterlockedAdd(box_accum[base + 4], s_count, dummy);
-        if (s_edge_hits > 0u) InterlockedAdd(box_accum[base + 5], s_edge_hits, dummy);
-        if (s_motion_hits > 0u) InterlockedAdd(box_accum[base + 6], s_motion_hits, dummy);
-        if (s_halo_hits > 0u) InterlockedAdd(box_accum[base + 7], s_halo_hits, dummy);
-        if (s_stat_cnt > 0u) {
-            InterlockedAdd(box_accum[base + 14], s_stat_cnt, dummy);
-            InterlockedAdd(box_accum[base + 8], s_luma_sum, dummy);
-            InterlockedAdd(box_accum[base + 9], s_luma_sq, dummy);
-            InterlockedAdd(box_accum[base + 10], s_r_sum, dummy);
-            InterlockedAdd(box_accum[base + 11], s_g_sum, dummy);
-            InterlockedAdd(box_accum[base + 12], s_b_sum, dummy);
-            InterlockedAdd(box_accum[base + 13], s_contrast_sum, dummy);
+    if (tid < SLM_SLOTS) {
+        uint sp1 = s_key[tid];
+        uint cnt = s_count[tid];
+        if (sp1 != 0u && cnt > 0u) {
+            uint base = (sp1 - 1u) * ACCUM_STRIDE;
+            uint dummy;
+            if (s_min_x[tid] < box_accum[base + 0]) InterlockedMin(box_accum[base + 0], s_min_x[tid], dummy);
+            if (s_min_y[tid] < box_accum[base + 1]) InterlockedMin(box_accum[base + 1], s_min_y[tid], dummy);
+            if (s_max_x[tid] > box_accum[base + 2]) InterlockedMax(box_accum[base + 2], s_max_x[tid], dummy);
+            if (s_max_y[tid] > box_accum[base + 3]) InterlockedMax(box_accum[base + 3], s_max_y[tid], dummy);
+            InterlockedAdd(box_accum[base + 4], cnt, dummy);
+            if (s_edge_hits[tid] > 0u) InterlockedAdd(box_accum[base + 5], s_edge_hits[tid], dummy);
+            if (s_motion_hits[tid] > 0u) InterlockedAdd(box_accum[base + 6], s_motion_hits[tid], dummy);
+            if (s_halo_hits[tid] > 0u) InterlockedAdd(box_accum[base + 7], s_halo_hits[tid], dummy);
+            if (s_stat_cnt[tid] > 0u) {
+                InterlockedAdd(box_accum[base + 14], s_stat_cnt[tid], dummy);
+                InterlockedAdd(box_accum[base + 8], s_luma_sum[tid], dummy);
+                atomic_add_luma_sq(base, s_luma_sq[tid]);
+                InterlockedAdd(box_accum[base + 10], s_r_sum[tid], dummy);
+                InterlockedAdd(box_accum[base + 11], s_g_sum[tid], dummy);
+                InterlockedAdd(box_accum[base + 12], s_b_sum[tid], dummy);
+                InterlockedAdd(box_accum[base + 13], s_contrast_sum[tid], dummy);
+            }
         }
     }
 }
@@ -368,7 +432,7 @@ void cs_finalize_boxes(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    uint base = slot * 16u;
+    uint base = slot * ACCUM_STRIDE;
     uint hx1 = box_accum[base + 0];
     uint hy1 = box_accum[base + 1];
     uint hx2 = box_accum[base + 2] + 1u;
@@ -416,7 +480,7 @@ void cs_finalize_boxes(uint3 dtid : SV_DispatchThreadID) {
 
     uint scnt = max(box_accum[base + 14], 1u);
     uint mean_l = box_accum[base + 8] / scnt;
-    uint mean_l_sq = box_accum[base + 9] / scnt;
+    uint mean_l_sq = div_u64_u32(box_accum[base + 16], box_accum[base + 9], scnt);
     uint luma_var = (mean_l_sq > mean_l * mean_l) ? (mean_l_sq - mean_l * mean_l) : 0u;
     uint fg_contrast = box_accum[base + 13] / scnt;
     uint halo_ratio = (box_accum[base + 7] * 255u) / max(hw + hh, 1u);

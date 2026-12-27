@@ -27,7 +27,7 @@ use ai2pc_core::{
 use ai2pc_protocol::diff::{FrameOutput, StateTracker};
 use ai2pc_protocol::ipc::IpcMessage;
 use ai2pc_protocol::scene::{attach_taint, build_scene_graph_v2, print_scene_graph};
-use capture::{DesktopCapture, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT};
+use capture::{DesktopCapture, DesktopFrame, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT};
 use cli::{
     generate_csprng_token, parse_args, print_help, probe_status, write_user_token_file, Command,
     DEFAULT_PIPE_NAME, DEFAULT_TCP_ADDR,
@@ -263,25 +263,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     while running.load(Ordering::SeqCst) {
-        match capture.capture_frame() {
+        match capture.capture_frame_prefer_vram() {
             Ok(frame) => {
-                let blank = frame.data.iter().step_by(64).all(|&b| b == 0);
-                if blank && frame_count < 10 {
-                    thread::sleep(Duration::from_millis(25));
-                    continue;
+                let (fw, fh, cap_us) = (frame.width(), frame.height(), frame.capture_us());
+                // Lazily materialize CPU BGRA only when blank-frame warmup, OCR, color, or memory needs it.
+                let mut cpu_bgra_cache: Option<std::borrow::Cow<'_, [u8]>> = None;
+
+                if frame_count < 10 {
+                    if cpu_bgra_cache.is_none() {
+                        cpu_bgra_cache = Some(capture.ensure_cpu_bgra(&frame)?);
+                    }
+                    if let Some(bgra) = cpu_bgra_cache.as_deref() {
+                        if bgra.iter().step_by(64).all(|&b| b == 0) {
+                            thread::sleep(Duration::from_millis(25));
+                            continue;
+                        }
+                    }
                 }
                 frame_count += 1;
                 let now_us = epoch.elapsed().as_micros() as u64;
                 let frame_us = last_frame.elapsed().as_micros().max(1) as u64;
                 last_frame = Instant::now();
 
-                if (frame.width, frame.height) != gpu_dim {
-                    gpu.resize(frame.width, frame.height)?;
-                    gpu_dim = (frame.width, frame.height);
+                if (fw, fh) != gpu_dim {
+                    gpu.resize(fw, fh)?;
+                    gpu_dim = (fw, fh);
                 }
 
                 let t_gpu = Instant::now();
-                let gpu_boxes = gpu.execute_frame(&frame.data)?;
+                let gpu_boxes = match &frame {
+                    DesktopFrame::Vram { srv, .. } => gpu.execute_vram_srv(srv)?,
+                    DesktopFrame::Cpu(f) => gpu.execute_frame(&f.data)?,
+                };
                 let gpu_us = t_gpu.elapsed().as_micros() as u64;
 
                 let t_hier = Instant::now();
@@ -304,8 +317,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cursor,
                     mouse_down,
                     timestamp_us: now_us,
-                    viewport_w: frame.width,
-                    viewport_h: frame.height,
+                    viewport_w: fw,
+                    viewport_h: fh,
                 };
                 let features = infer_visual_states(&gpu_boxes, &hierarchy, &mut carets, &ictx);
                 let hier_us = t_hier.elapsed().as_micros() as u64;
@@ -320,17 +333,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .wrapping_mul(0x100000001b3)
                 });
                 if sig != last_sig || frame_count == 1 {
+                    if cpu_bgra_cache.is_none() {
+                        cpu_bgra_cache = Some(capture.ensure_cpu_bgra(&frame)?);
+                    }
+                    let bgra = cpu_bgra_cache.as_deref().unwrap_or(&[]);
                     let (regs, tm) = match &ocr_engine {
-                        Some(o) => match o.recognize_full_frame(
-                            &frame.data,
-                            frame.width,
-                            frame.height,
-                            &boxes,
-                        ) {
+                        Some(o) => match o.recognize_full_frame(bgra, fw, fh, &boxes) {
                             Ok(pair) => pair,
                             Err(e) => {
                                 log::debug!("full ocr failed: {e}");
-                                o.extract_all(&frame.data, frame.width, frame.height, &boxes, 16)
+                                o.extract_all(bgra, fw, fh, &boxes, 16)
                             }
                         },
                         None => (Vec::new(), OcrTimings::default()),
@@ -357,8 +369,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &hierarchy,
                     &cached_text,
                     &features,
-                    frame.width,
-                    frame.height,
+                    fw,
+                    fh,
                     origin,
                     scale_factor,
                     frame_count,
@@ -366,30 +378,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 taskbar::enrich_scene_graph_with_apps(&mut graph, &apps);
                 os_metadata.enrich_scene_graph(&mut graph);
-                ai2pc_protocol::scene::enrich_scene_graph_colors(
-                    &mut graph,
-                    &frame.data,
-                    frame.width,
-                    frame.height,
-                );
+                // ponytail: color/memory enrichment still reads CPU BGRA lazily once per frame;
+                // move swatch sampling onto GPU descriptors later to drop readback on static frames.
+                if cpu_bgra_cache.is_none() {
+                    cpu_bgra_cache = Some(capture.ensure_cpu_bgra(&frame)?);
+                }
+                let bgra = cpu_bgra_cache.as_deref().unwrap_or(&[]);
+                ai2pc_protocol::scene::enrich_scene_graph_colors(&mut graph, bgra, fw, fh);
                 if let Some(mem) = &memory_store {
                     let app = window_title.clone().unwrap_or_else(|| "*".into());
-                    memory::enrich_scene_graph_memory(
-                        &mut graph,
-                        &frame.data,
-                        frame.width,
-                        frame.height,
-                        &app,
-                        mem,
-                    );
+                    memory::enrich_scene_graph_memory(&mut graph, bgra, fw, fh, &app, mem);
                 }
                 attach_taint(&mut graph);
                 let sg_us = t_sg.elapsed().as_micros() as u64;
 
                 #[cfg(feature = "debug-dump")]
                 if is_once {
-                    dump::frame(&frame, "debug_frame.png");
-                    dump::boxes(&frame, &boxes, "debug_boxes.png");
+                    let dumped = capture::CapturedFrame {
+                        width: fw,
+                        height: fh,
+                        data: bgra.to_vec(),
+                        capture_us: cap_us,
+                    };
+                    dump::frame(&dumped, "debug_frame.png");
+                    dump::boxes(&dumped, &boxes, "debug_boxes.png");
                 }
                 if is_once {
                     print_tree(&hierarchy);
@@ -438,7 +450,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-                let total_us = frame.capture_us + gpu_us + hier_us + cached_ocr.total_us + sg_us;
+                let total_us = cap_us + gpu_us + hier_us + cached_ocr.total_us + sg_us;
                 let fps = 1_000_000.0 / frame_us as f32;
                 let stopped = io_bus.is_emergency_stopped();
 
@@ -450,7 +462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         seq: frame_count,
                         fps,
                         total_us,
-                        dxgi_us: frame.capture_us,
+                        dxgi_us: cap_us,
                         bil_us: gpu_us,
                         ccl_us: 0,
                         ocr_us: cached_ocr.total_us,
@@ -460,20 +472,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         diff_mutations: muts,
                         active_window: window_title.clone().unwrap_or_default(),
                         safety_status: if stopped { "STOPPED" } else { "ARMED" }.into(),
-                        viewport_w: frame.width,
-                        viewport_h: frame.height,
+                        viewport_w: fw,
+                        viewport_h: fh,
                     });
                 }
 
                 if is_json_log {
                     println!(
-                        r#"{{"frame":{frame_count},"capture_us":{},"gpu_us":{gpu_us},"ocr_us":{},"sg_us":{sg_us},"nodes":{node_count},"mutations":{muts},"total_us":{total_us},"fps":{fps:.1}}}"#,
-                        frame.capture_us, cached_ocr.total_us
+                        r#"{{"frame":{frame_count},"capture_us":{cap_us},"gpu_us":{gpu_us},"ocr_us":{},"sg_us":{sg_us},"nodes":{node_count},"mutations":{muts},"total_us":{total_us},"fps":{fps:.1}}}"#,
+                        cached_ocr.total_us
                     );
                 } else if frame_count.is_multiple_of(60) || is_once {
                     log::info!(
-                        "#{frame_count} {fps:.0}fps cap={}us gpu={gpu_us}us ocr={}us sg={sg_us}us nodes={node_count} mut={muts}",
-                        frame.capture_us, cached_ocr.total_us
+                        "#{frame_count} {fps:.0}fps cap={cap_us}us gpu={gpu_us}us ocr={}us sg={sg_us}us nodes={node_count} mut={muts}",
+                        cached_ocr.total_us
                     );
                 }
 
