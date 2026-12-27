@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ai2pcd",
     "crates/ai2pc-core",
     "crates/ai2pc-protocol",
+    "crates/ai2pc-pal",
+    "crates/ai2pcd",
 ]
 
 [workspace.package]

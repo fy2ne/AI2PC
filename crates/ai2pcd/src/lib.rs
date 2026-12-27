@@ -1,14 +1,11 @@
 //! `ai2pcd` library interface for testing and integration.
 
-pub mod capture;
+#[cfg(target_os = "windows")]
+pub use ai2pc_pal::windows::{capture, compute, ocr, os_metadata, overlay, taskbar};
+
 pub mod channel;
 pub mod cli;
-pub mod compute;
 pub mod io_bus;
 pub mod ipc;
 pub mod memory;
-pub mod ocr;
-pub mod os_metadata;
-pub mod overlay;
 pub mod safety;
-pub mod taskbar;

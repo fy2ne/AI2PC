@@ -1,6 +1,6 @@
 [package]
 name        = "ai2pcd"
-description = "Windows GPU perception and capability-gated I/O daemon for AI2PC (formerly VACT)."
+description = "Cross-platform perception and capability-gated I/O daemon for AI2PC."
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
@@ -23,10 +23,13 @@ debug-dump = ["dep:image"]
 log.workspace        = true
 env_logger.workspace = true
 ctrlc.workspace      = true
-windows.workspace    = true
 image = { workspace = true, optional = true }
 ai2pc-core     = { version = "1.0.0", path = "../ai2pc-core" }
 ai2pc-protocol = { version = "1.0.0", path = "../ai2pc-protocol" }
+ai2pc-pal      = { version = "1.0.0", path = "../ai2pc-pal" }
 serde.workspace      = true
 serde_json.workspace = true
 rusqlite.workspace   = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13", features = ["shm", "xtest", "allow-unsafe-code"] }

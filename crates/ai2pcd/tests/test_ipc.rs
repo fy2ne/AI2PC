@@ -87,7 +87,11 @@ fn sample_scene(seq: u64) -> SceneGraph {
 #[test]
 fn test_ipc_pre_handshake_isolation_and_binary_default() {
     let port = "127.0.0.1:4311";
-    let pipe = r"\\.\pipe\AI2PC_TEST_PIPE_BINARY_DEF";
+    let pipe = if cfg!(windows) {
+        r"\\.\pipe\AI2PC_TEST_PIPE_BINARY_DEF".to_string()
+    } else {
+        format!("/tmp/ai2pc-test-bin-{}.sock", std::process::id())
+    };
 
     let bus = Arc::new(IoBus::new());
     let server = IpcServer::with_security(
@@ -262,7 +266,11 @@ fn test_ipc_pre_handshake_isolation_and_binary_default() {
 #[test]
 fn test_ipc_plan_mode_json_codec_and_seq_dhash_checks() {
     let port = "127.0.0.1:4312";
-    let pipe = r"\\.\pipe\AI2PC_TEST_PIPE_PLAN";
+    let pipe = if cfg!(windows) {
+        r"\\.\pipe\AI2PC_TEST_PIPE_PLAN".to_string()
+    } else {
+        format!("/tmp/ai2pc-test-plan-{}.sock", std::process::id())
+    };
 
     let bus = Arc::new(IoBus::new());
     bus.update_scene(sample_scene(10));
@@ -379,7 +387,11 @@ fn test_ipc_plan_mode_json_codec_and_seq_dhash_checks() {
 #[test]
 fn test_ipc_auth_assist_act_gating_and_action_verified() {
     let port = "127.0.0.1:4313";
-    let pipe = r"\\.\pipe\AI2PC_TEST_PIPE_AUTH";
+    let pipe = if cfg!(windows) {
+        r"\\.\pipe\AI2PC_TEST_PIPE_AUTH".to_string()
+    } else {
+        format!("/tmp/ai2pc-test-auth-{}.sock", std::process::id())
+    };
 
     let mem = Arc::new(MemoryStore::open_in_memory().unwrap());
     let bus = Arc::new(IoBus::with_memory(Arc::clone(&mem)));
@@ -615,7 +627,11 @@ fn test_ipc_auth_assist_act_gating_and_action_verified() {
 #[test]
 fn test_ipc_phase1b_batch_crop_taint_and_channels() {
     let port = "127.0.0.1:4314";
-    let pipe = r"\\.\pipe\AI2PC_TEST_PIPE_P1B";
+    let pipe = if cfg!(windows) {
+        r"\\.\pipe\AI2PC_TEST_PIPE_P1B".to_string()
+    } else {
+        format!("/tmp/ai2pc-test-p1b-{}.sock", std::process::id())
+    };
 
     let bus = Arc::new(IoBus::new());
     bus.update_scene(sample_scene(10));

@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::D3d11Pipeline;
-use crate::capture::standalone_device;
+use crate::windows::capture::standalone_device;
 
 pub fn run_d3d11_benchmark(iters: u32, w: u32, h: u32) -> Result<(), Box<dyn std::error::Error>> {
     let (dev, ctx) = standalone_device()?;

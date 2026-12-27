@@ -4,33 +4,51 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ai2pc_pal::InputInjector;
 use ai2pc_protocol::ipc::WaitPredicate;
-use ai2pc_protocol::keys::{
-    is_blocked_key, is_risky_key, resolve_canonical_key, vk_from_code, MOD_ALT, MOD_CTRL, MOD_META,
-    MOD_SHIFT,
-};
+use ai2pc_protocol::keys::{is_blocked_key, is_risky_key, resolve_canonical_key};
 use ai2pc_protocol::{ConfidentialityLevel, SceneGraph, SceneNode, Taint};
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, PostMessageW, SM_CXSCREEN,
-    SM_CYSCREEN, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+
+#[cfg(target_os = "windows")]
+pub use ai2pc_pal::windows::input::{
+    direct_click_checked, direct_double_click_checked, direct_drag_checked, direct_key_checked,
+    direct_key_combo_checked, direct_right_click_checked, direct_scroll_checked,
+    direct_type_checked, ghost_click, ghost_click_foreground, ghost_key, ghost_type,
+    release_all_modifiers, smooth_mouse_move_checked, to_absolute, VK_F12,
 };
 
-/// Virtual-key code for F12 (Global Emergency Kill-Switch — never injectable synthetically).
+#[cfg(not(target_os = "windows"))]
 pub const VK_F12: u16 = 0x7B;
+
+#[cfg(not(target_os = "windows"))]
+pub fn release_all_modifiers() {
+    ai2pc_pal::platform::new_input_injector().release_all_modifiers();
+}
 
 const VK_DELETE: u16 = 0x2E;
 const VK_F4: u16 = 0x73;
 const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
+
+pub fn detect_route_mode() -> RouteMode {
+    match ai2pc_pal::platform::new_input_injector().detect_route_mode() {
+        ai2pc_pal::RouteMode::Direct => RouteMode::Direct,
+        ai2pc_pal::RouteMode::Ghost => RouteMode::Ghost,
+    }
+}
+
+fn check_stop(stop: &AtomicBool) -> Result<(), String> {
+    if stop.load(Ordering::SeqCst) {
+        Err("Global Emergency Stop (F12) is active. Synthetic I/O is locked.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn platform_injector() -> ai2pc_pal::platform::PlatformInputInjector {
+    ai2pc_pal::platform::new_input_injector()
+}
 
 /// The routing mode chosen for an action.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,585 +272,7 @@ fn verify_scene_preconditions(
 
 // ── Auto-routing ─────────────────────────────────────────────────────────────
 
-const GHOST_CLASSES: &[&str] = &[
-    "#32770",
-    "Button",
-    "Edit",
-    "Static",
-    "ListBox",
-    "ComboBox",
-    "ScrollBar",
-    "msctls_trackbar32",
-    "SysListView32",
-    "SysTreeView32",
-];
-
-pub fn detect_route_mode() -> RouteMode {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_invalid() {
-        return RouteMode::Direct;
-    }
-
-    let mut buf = [0u16; 256];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if len <= 0 {
-        return RouteMode::Direct;
-    }
-
-    let class = String::from_utf16_lossy(&buf[..len as usize]);
-    if GHOST_CLASSES
-        .iter()
-        .any(|&c| c.eq_ignore_ascii_case(&class))
-    {
-        RouteMode::Ghost
-    } else {
-        RouteMode::Direct
-    }
-}
-
-// ── Direct Mode — SendInput helpers ──────────────────────────────────────────
-
-pub fn to_absolute(x: i32, y: i32, vw: i32, vh: i32) -> (i32, i32) {
-    let sw = if vw > 0 {
-        vw
-    } else {
-        unsafe { GetSystemMetrics(SM_CXSCREEN) }
-    };
-    let sh = if vh > 0 {
-        vh
-    } else {
-        unsafe { GetSystemMetrics(SM_CYSCREEN) }
-    };
-    let nx = (x as i64 * 65535) / (sw as i64 - 1).max(1);
-    let ny = (y as i64 * 65535) / (sh as i64 - 1).max(1);
-    (nx.clamp(0, 65535) as i32, ny.clamp(0, 65535) as i32)
-}
-
-fn check_stop(stop: &AtomicBool) -> Result<(), String> {
-    if stop.load(Ordering::SeqCst) {
-        Err("Global Emergency Stop (F12) is active. Synthetic I/O is locked.".to_string())
-    } else {
-        Ok(())
-    }
-}
-
-/// Smoothly glides the mouse cursor to `(target_x, target_y)`, checking `stop`
-/// on every micro-step so F12 aborts mid-glide immediately.
-pub fn smooth_mouse_move_checked(
-    target_x: i32,
-    target_y: i32,
-    vw: i32,
-    vh: i32,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    check_stop(stop)?;
-
-    let mut cur = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cur);
-    }
-    let start_x = cur.x as f32;
-    let start_y = cur.y as f32;
-    let end_x = target_x as f32;
-    let end_y = target_y as f32;
-
-    let dist = ((end_x - start_x).powi(2) + (end_y - start_y).powi(2)).sqrt();
-    if dist < 4.0 {
-        check_stop(stop)?;
-        let (ax, ay) = to_absolute(target_x, target_y, vw, vh);
-        let move_ev = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: ax,
-                    dy: ay,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let _ = unsafe { SendInput(&[move_ev], std::mem::size_of::<INPUT>() as i32) };
-        return Ok(());
-    }
-
-    let steps = ((dist / 45.0).clamp(8.0, 20.0)) as usize;
-    let step_delay = std::time::Duration::from_millis((120 / steps).clamp(4, 12) as u64);
-
-    for i in 1..=steps {
-        check_stop(stop)?;
-        let t = i as f32 / steps as f32;
-        let ease = t * t * (3.0 - 2.0 * t);
-        let curr_x = (start_x + (end_x - start_x) * ease).round() as i32;
-        let curr_y = (start_y + (end_y - start_y) * ease).round() as i32;
-
-        let (ax, ay) = to_absolute(curr_x, curr_y, vw, vh);
-        let move_ev = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: ax,
-                    dy: ay,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let _ = unsafe { SendInput(&[move_ev], std::mem::size_of::<INPUT>() as i32) };
-        std::thread::sleep(step_delay);
-        check_stop(stop)?;
-    }
-    Ok(())
-}
-
-fn send_click_commit(x: i32, y: i32, vw: i32, vh: i32, move_first: bool) -> Result<(), String> {
-    let (ax, ay) = to_absolute(x, y, vw, vh);
-    if move_first {
-        let move_ev = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: ax,
-                    dy: ay,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let _ = unsafe { SendInput(&[move_ev], std::mem::size_of::<INPUT>() as i32) };
-    }
-
-    let down_ev = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ax,
-                dy: ay,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let up_ev = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ax,
-                dy: ay,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-
-    let events = [down_ev, up_ev];
-    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
-    if sent != events.len() as u32 {
-        return Err(windows::core::Error::from_win32().to_string());
-    }
-    Ok(())
-}
-
-fn send_right_click_commit(
-    x: i32,
-    y: i32,
-    vw: i32,
-    vh: i32,
-    move_first: bool,
-) -> Result<(), String> {
-    let (ax, ay) = to_absolute(x, y, vw, vh);
-    let mut events = Vec::with_capacity(3);
-    if move_first {
-        events.push(INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: ax,
-                    dy: ay,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
-    }
-    events.push(INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ax,
-                dy: ay,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_ABSOLUTE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    });
-    events.push(INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ax,
-                dy: ay,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_ABSOLUTE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    });
-    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
-    if sent != events.len() as u32 {
-        return Err(windows::core::Error::from_win32().to_string());
-    }
-    Ok(())
-}
-
-fn send_mouse_btn(
-    x: i32,
-    y: i32,
-    vw: i32,
-    vh: i32,
-    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
-) -> Result<(), String> {
-    let (ax, ay) = to_absolute(x, y, vw, vh);
-    let ev = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ax,
-                dy: ay,
-                mouseData: 0,
-                dwFlags: flags | MOUSEEVENTF_ABSOLUTE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let sent = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
-    if sent != 1 {
-        return Err(windows::core::Error::from_win32().to_string());
-    }
-    Ok(())
-}
-
-/// Drag from `from` to `to`, checking F12 on every micro-step and releasing on abort.
-pub fn direct_drag_checked(
-    from: (i32, i32),
-    to: (i32, i32),
-    vp: (i32, i32),
-    humanize: bool,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let (x1, y1) = from;
-    let (x2, y2) = to;
-    let (vw, vh) = vp;
-    check_stop(stop)?;
-    if humanize {
-        smooth_mouse_move_checked(x1, y1, vw, vh, stop)?;
-    } else {
-        send_mouse_btn(x1, y1, vw, vh, MOUSEEVENTF_MOVE)?;
-    }
-    check_stop(stop)?;
-    send_mouse_btn(x1, y1, vw, vh, MOUSEEVENTF_LEFTDOWN)?;
-    let steps = if humanize { 12usize } else { 4usize };
-    for i in 1..=steps {
-        if let Err(e) = check_stop(stop) {
-            let _ = send_mouse_btn(x1, y1, vw, vh, MOUSEEVENTF_LEFTUP);
-            return Err(e);
-        }
-        let t = i as f32 / steps as f32;
-        let cx = (x1 as f32 + (x2 - x1) as f32 * t).round() as i32;
-        let cy = (y1 as f32 + (y2 - y1) as f32 * t).round() as i32;
-        let _ = send_mouse_btn(cx, cy, vw, vh, MOUSEEVENTF_MOVE);
-        if humanize {
-            std::thread::sleep(std::time::Duration::from_millis(8));
-        }
-    }
-    send_mouse_btn(x2, y2, vw, vh, MOUSEEVENTF_LEFTUP)
-}
-
-fn send_vk_event(vk: u16, key_up: bool) -> Result<(), String> {
-    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-    let is_extended = matches!(
-        vk,
-        91 | 92 | 93 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 45 | 46 | 0xA3 | 0xA5
-    );
-    let mut flags = if is_extended {
-        KEYEVENTF_EXTENDEDKEY
-    } else {
-        KEYBD_EVENT_FLAGS(0)
-    };
-    if key_up {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    let ev = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: scan,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let sent = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
-    if sent != 1 {
-        return Err(windows::core::Error::from_win32().to_string());
-    }
-    Ok(())
-}
-
-/// Send a canonical W3C/HID/legacy-VK key with optional modifier bitmask.
-/// Synthetic `F12` (`0x7B` / HID `0x45`) is unconditionally blocked.
-pub fn direct_key_combo_checked(
-    key_code: Option<&str>,
-    hid_usage: Option<u16>,
-    vk: Option<u16>,
-    modifiers: u8,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let resolved_code = resolve_canonical_key(key_code, hid_usage, vk);
-    if let Some(code) = resolved_code {
-        if is_blocked_key(code) {
-            return Err("ERR_BLOCKED_KEY: synthetic F12 is prohibited".to_string());
-        }
-    }
-    let target_vk = match resolved_code.and_then(vk_from_code).or(vk) {
-        Some(VK_F12) => return Err("ERR_BLOCKED_KEY: synthetic VK_F12 is prohibited".to_string()),
-        Some(v) => v,
-        None => return Err("ERR_INVALID_KEY: unrecognized key_code/hid_usage/vk".to_string()),
-    };
-    check_stop(stop)?;
-
-    let mut mods: Vec<u16> = Vec::with_capacity(4);
-    if (modifiers & MOD_CTRL) != 0 {
-        mods.push(0x11);
-    }
-    if (modifiers & MOD_ALT) != 0 {
-        mods.push(0x12);
-    }
-    if (modifiers & MOD_SHIFT) != 0 {
-        mods.push(0x10);
-    }
-    if (modifiers & MOD_META) != 0 {
-        mods.push(VK_LWIN);
-    }
-
-    for &m in &mods {
-        check_stop(stop)?;
-        send_vk_event(m, false)?;
-    }
-    let press_res = (|| -> Result<(), String> {
-        check_stop(stop)?;
-        send_vk_event(target_vk, false)?;
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        send_vk_event(target_vk, true)
-    })();
-    for &m in mods.iter().rev() {
-        let _ = send_vk_event(m, true);
-    }
-    press_res
-}
-
-/// Type a UTF-16 string via `SendInput`, checking `stop` before every single code unit.
-pub fn direct_type_checked(text: &str, stop: &AtomicBool) -> Result<(), String> {
-    for ch in text.encode_utf16() {
-        check_stop(stop)?;
-        let down = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: ch,
-                    dwFlags: KEYEVENTF_UNICODE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let up = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: ch,
-                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let events = [down, up];
-        let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
-        if sent != events.len() as u32 {
-            return Err(windows::core::Error::from_win32().to_string());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
-    Ok(())
-}
-
-/// Send a virtual-key press via `SendInput`. Synthetic `VK_F12` is unconditionally blocked.
-pub fn direct_key_checked(vk: u16, stop: &AtomicBool) -> Result<(), String> {
-    if vk == VK_F12 {
-        return Err("ERR_BLOCKED_KEY: synthetic VK_F12 is prohibited".to_string());
-    }
-    check_stop(stop)?;
-
-    let vkey = VIRTUAL_KEY(vk);
-    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-
-    let is_extended = matches!(
-        vk,
-        91 | 92 | 93 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 45 | 46
-    );
-    let base_flags = if is_extended {
-        KEYEVENTF_EXTENDEDKEY
-    } else {
-        KEYBD_EVENT_FLAGS(0)
-    };
-
-    let down = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vkey,
-                wScan: scan,
-                dwFlags: base_flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let up = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vkey,
-                wScan: scan,
-                dwFlags: base_flags | KEYEVENTF_KEYUP,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-
-    unsafe {
-        let sent_down = SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
-        if sent_down != 1 {
-            return Err(windows::core::Error::from_win32().to_string());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        let sent_up = SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
-        if sent_up != 1 {
-            return Err(windows::core::Error::from_win32().to_string());
-        }
-    }
-    Ok(())
-}
-
-/// Release all modifier keys to prevent stuck keys after chords or cancellations.
-pub fn release_all_modifiers() {
-    for &vk in &[0x5B, 0x5C, 0x11, 0x12, 0x10] {
-        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-        let up = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
-                    dwFlags: if vk == 0x5B || vk == 0x5C {
-                        KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY
-                    } else {
-                        KEYEVENTF_KEYUP
-                    },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let _ = unsafe { SendInput(&[up], std::mem::size_of::<INPUT>() as i32) };
-    }
-}
-
-pub fn direct_scroll_checked(
-    x: i32,
-    y: i32,
-    delta_y: i32,
-    vw: i32,
-    vh: i32,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    check_stop(stop)?;
-    let (ax, ay) = to_absolute(x, y, vw, vh);
-    let ev = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ax,
-                dy: ay,
-                mouseData: delta_y.wrapping_neg() as u32,
-                dwFlags: MOUSEEVENTF_WHEEL | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let sent = unsafe { SendInput(&[ev], std::mem::size_of::<INPUT>() as i32) };
-    if sent != 1 {
-        return Err(windows::core::Error::from_win32().to_string());
-    }
-    Ok(())
-}
-
-pub fn ghost_click(hwnd: HWND, lx: i32, ly: i32) -> windows::core::Result<()> {
-    let lparam = LPARAM((((ly as u32 as usize) << 16) | (lx as u32 as usize & 0xffff)) as isize);
-    unsafe {
-        PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), lparam)?;
-        PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lparam)?;
-    }
-    Ok(())
-}
-
-pub fn ghost_type(hwnd: HWND, text: &str) -> windows::core::Result<()> {
-    for ch in text.chars() {
-        let w = WPARAM(ch as usize);
-        unsafe {
-            PostMessageW(Some(hwnd), WM_CHAR, w, LPARAM(1))?;
-        }
-    }
-    Ok(())
-}
-
-pub fn ghost_key(hwnd: HWND, vk: u16) -> Result<(), String> {
-    if vk == VK_F12 {
-        return Err("ERR_BLOCKED_KEY: synthetic VK_F12 is prohibited".to_string());
-    }
-    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as usize;
-    let repeat_lparam = LPARAM(((scan << 16) | 1) as isize);
-    let up_lparam = LPARAM(((1usize << 31) | (1usize << 30) | (scan << 16) | 1) as isize);
-    unsafe {
-        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk as usize), repeat_lparam)
-            .map_err(|e| e.to_string())?;
-        PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(vk as usize), up_lparam)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
+// ── Platform Input Dispatch (delegated to ai2pc-pal) ─────────────────────────
 
 // ── I/O Bus ──────────────────────────────────────────────────────────────────
 
@@ -1087,6 +527,7 @@ impl IoBus {
         action: AgentAction,
         opts: DispatchOptions,
     ) -> ActionResult {
+        #[cfg(target_os = "windows")]
         crate::capture::attach_interactive_desktop();
         let (action_name, target_id) = match &action {
             AgentAction::Click { target_id } => ("CLICK", *target_id),
@@ -1274,8 +715,9 @@ impl IoBus {
         };
 
         let route = detect_route_mode();
-        let hwnd = unsafe { GetForegroundWindow() };
+        let injector = platform_injector();
 
+        #[cfg(target_os = "windows")]
         if let Some((x, y)) = coords {
             crate::overlay::DebugOverlay::register_click(
                 x as u32,
@@ -1288,7 +730,9 @@ impl IoBus {
         let atomic_click =
             |x0: i32, y0: i32, vw0: i32, vh0: i32, use_ghost: bool| -> Result<(), String> {
                 if !use_ghost && opts.humanize {
-                    smooth_mouse_move_checked(x0, y0, vw0, vh0, &self.emergency_stopped)?;
+                    injector
+                        .move_to(x0, y0, (vw0, vh0), true, &self.emergency_stopped)
+                        .map_err(|e| e.to_string())?;
                 }
                 // Atomic pre-commit re-verification while holding scene lock right before button-down.
                 let scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
@@ -1302,16 +746,15 @@ impl IoBus {
                 )?;
                 let (fx, fy) = fresh_coords.ok_or_else(|| format!("Node {target_id} not found"))?;
                 check_stop(&self.emergency_stopped)?;
+                #[cfg(target_os = "windows")]
                 if use_ghost {
-                    let mut pt = POINT { x: fx, y: fy };
-                    if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
-                        ghost_click(hwnd, pt.x, pt.y).map_err(|e| e.to_string())
-                    } else {
-                        Err("ScreenToClient failed".to_string())
-                    }
-                } else {
-                    send_click_commit(fx, fy, fvw, fvh, !opts.humanize || (fx, fy) != (x0, y0))
+                    return ghost_click_foreground(fx, fy);
                 }
+                let _ = use_ghost;
+                let need_move = !opts.humanize || (fx, fy) != (x0, y0);
+                injector
+                    .click(fx, fy, (fvw, fvh), need_move, &self.emergency_stopped)
+                    .map_err(|e| e.to_string())
             };
 
         let result = match action {
@@ -1327,7 +770,9 @@ impl IoBus {
                     atomic_click(x, y, vw, vh, false).and_then(|()| {
                         std::thread::sleep(std::time::Duration::from_millis(45));
                         check_stop(&self.emergency_stopped)?;
-                        send_click_commit(x, y, vw, vh, false)
+                        injector
+                            .click(x, y, (vw, vh), false, &self.emergency_stopped)
+                            .map_err(|e| e.to_string())
                     })
                 } else {
                     Err(format!("Node {target_id} not found in scene graph"))
@@ -1337,7 +782,7 @@ impl IoBus {
                 if let Some((x, y)) = coords {
                     if opts.humanize {
                         if let Err(e) =
-                            smooth_mouse_move_checked(x, y, vw, vh, &self.emergency_stopped)
+                            injector.move_to(x, y, (vw, vh), true, &self.emergency_stopped)
                         {
                             return ActionResult {
                                 action: action_name.to_string(),
@@ -1346,7 +791,7 @@ impl IoBus {
                                 coords,
                                 ok: false,
                                 simulated: false,
-                                error: Some(e),
+                                error: Some(e.to_string()),
                             };
                         }
                     }
@@ -1361,7 +806,15 @@ impl IoBus {
                         )?;
                         let (fx, fy) =
                             fresh_coords.ok_or_else(|| format!("Node {target_id} not found"))?;
-                        send_right_click_commit(fx, fy, fvw, fvh, !opts.humanize)
+                        injector
+                            .right_click(
+                                fx,
+                                fy,
+                                (fvw, fvh),
+                                !opts.humanize,
+                                &self.emergency_stopped,
+                            )
+                            .map_err(|e| e.to_string())
                     })
                 } else {
                     Err(format!("Node {target_id} not found in scene graph"))
@@ -1390,13 +843,15 @@ impl IoBus {
                             })
                         };
                         pre.and_then(|()| {
-                            direct_drag_checked(
-                                (x1, y1),
-                                (x2, y2),
-                                (vw, vh),
-                                opts.humanize,
-                                &self.emergency_stopped,
-                            )
+                            injector
+                                .drag(
+                                    (x1, y1),
+                                    (x2, y2),
+                                    (vw, vh),
+                                    opts.humanize,
+                                    &self.emergency_stopped,
+                                )
+                                .map_err(|e| e.to_string())
                         })
                     }
                     (None, _) => Err(format!("Node {target_id} not found in scene graph")),
@@ -1459,7 +914,9 @@ impl IoBus {
                         };
                     }
                 }
-                direct_type_checked(&text, &self.emergency_stopped)
+                injector
+                    .type_text(&text, &self.emergency_stopped)
+                    .map_err(|e| e.to_string())
             }
             AgentAction::Scroll { delta_y, .. } => {
                 let scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
@@ -1473,7 +930,9 @@ impl IoBus {
                     )?;
                     let (fx, fy) =
                         fresh_coords.ok_or_else(|| format!("Node {target_id} not found"))?;
-                    direct_scroll_checked(fx, fy, delta_y, fvw, fvh, &self.emergency_stopped)
+                    injector
+                        .scroll(fx, fy, delta_y, (fvw, fvh), &self.emergency_stopped)
+                        .map_err(|e| e.to_string())
                 })
             }
             AgentAction::Key {
@@ -1497,13 +956,15 @@ impl IoBus {
                     })
                 };
                 pre.and_then(|()| {
-                    direct_key_combo_checked(
-                        key_code.as_deref(),
-                        hid_usage,
-                        vk,
-                        modifiers,
-                        &self.emergency_stopped,
-                    )
+                    injector
+                        .key_combo(
+                            key_code.as_deref(),
+                            hid_usage,
+                            vk,
+                            modifiers,
+                            &self.emergency_stopped,
+                        )
+                        .map_err(|e| e.to_string())
                 })
             }
             AgentAction::Learn { .. } => unreachable!(),

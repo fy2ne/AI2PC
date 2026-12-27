@@ -1,0 +1,20 @@
+[package]
+name        = "ai2pc-pal"
+description = "Cross-platform OS abstraction layer (capture, compute, OCR, accessibility, input, IPC, kill-switch) for AI2PC."
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[dependencies]
+ai2pc-core     = { version = "1.0.0", path = "../ai2pc-core" }
+ai2pc-protocol = { version = "1.0.0", path = "../ai2pc-protocol" }
+log.workspace  = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["shm", "xtest", "allow-unsafe-code"] }
+libc  = "0.2"

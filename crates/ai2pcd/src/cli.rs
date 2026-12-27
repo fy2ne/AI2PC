@@ -1,9 +1,7 @@
 //! CLI Subcommands, Token Security & Diagnostics (`ai2pcd`).
 
 use std::{
-    fs,
     io::{Read, Write},
-    os::windows::fs::OpenOptionsExt,
     path::PathBuf,
     time::Instant,
 };
@@ -11,15 +9,32 @@ use std::{
 use ai2pc_protocol::ipc::{CapabilityMode, IpcMessage};
 use ai2pc_protocol::wire::{decode_ipc_binary, encode_ipc_binary, MAX_FRAME_BYTES};
 use ai2pc_protocol::PROTOCOL_VERSION;
-use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 
-pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\AI2PC";
+pub use ai2pc_pal::constant_time_eq;
+
+#[cfg(target_os = "windows")]
+pub const DEFAULT_PIPE_NAME: &str = ai2pc_pal::windows::ipc_pipe::DEFAULT_PIPE_NAME;
+#[cfg(not(target_os = "windows"))]
+pub const DEFAULT_PIPE_NAME: &str = "/tmp/ai2pc.sock";
+
 pub const DEFAULT_TCP_ADDR: &str = "127.0.0.1:4242";
+
+/// Return the platform's default IPC endpoint (Named Pipe on Windows, per-user UDS on Unix).
+pub fn default_ipc_endpoint() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        DEFAULT_PIPE_NAME.to_string()
+    }
+    #[cfg(unix)]
+    {
+        ai2pc_pal::unix_ipc::default_unix_socket_path()
+    }
+}
 
 /// Subcommands supported by the `ai2pcd` binary.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Start the continuous perception daemon, Named Pipe / TCP server, and I/O bus.
+    /// Start the continuous perception daemon, Named Pipe / UDS / TCP server, and I/O bus.
     Start {
         overlay: bool,
         json_log: bool,
@@ -30,9 +45,9 @@ pub enum Command {
     },
     /// Capture a single frame, output AST JSON & debug PNGs, then exit.
     Once { overlay: bool },
-    /// Query the status of an already-running `ai2pcd` daemon via Named Pipe probe.
+    /// Query the status of an already-running `ai2pcd` daemon via local IPC probe.
     Status { pipe_name: String },
-    /// Run the GPU compute and OCR latency benchmark suite.
+    /// Run the compute and latency benchmark suite.
     Bench {
         iterations: usize,
         test_readback: bool,
@@ -51,10 +66,10 @@ fn parse_start_flags(args: &[String]) -> Command {
     let allow_control = args.iter().any(|a| a == "--allow-control");
     let pipe_name = args
         .iter()
-        .position(|a| a == "--pipe")
+        .position(|a| a == "--pipe" || a == "--socket")
         .and_then(|i| args.get(i + 1))
         .cloned()
-        .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_string());
+        .unwrap_or_else(default_ipc_endpoint);
     let tcp_addr = args
         .iter()
         .position(|a| a == "--tcp")
@@ -83,7 +98,7 @@ pub fn parse_args(args: &[String]) -> Command {
         return Command::Start {
             overlay: false,
             json_log: false,
-            pipe_name: DEFAULT_PIPE_NAME.to_string(),
+            pipe_name: default_ipc_endpoint(),
             tcp_addr: DEFAULT_TCP_ADDR.to_string(),
             allow_control: false,
             token: None,
@@ -107,10 +122,10 @@ pub fn parse_args(args: &[String]) -> Command {
         "status" => {
             let pipe_name = args
                 .iter()
-                .position(|a| a == "--pipe")
+                .position(|a| a == "--pipe" || a == "--socket")
                 .and_then(|i| args.get(i + 1))
                 .cloned()
-                .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_string());
+                .unwrap_or_else(default_ipc_endpoint);
 
             Command::Status { pipe_name }
         }
@@ -140,67 +155,37 @@ pub fn parse_args(args: &[String]) -> Command {
     }
 }
 
-/// Generate a 256-bit cryptographically random hex token via Win32 `BCryptGenRandom`.
+/// Generate a 256-bit cryptographically random hex token via OS CSPRNG.
 pub fn generate_csprng_token() -> String {
-    let mut bytes = [0u8; 32];
-    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    assert!(
-        status.is_ok(),
-        "OS CSPRNG BCryptGenRandom failed: {status:?}"
-    );
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    ai2pc_pal::platform::generate_csprng_token()
 }
 
-/// Constant-time byte-slice equality (no early exit on mismatch).
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ab = if i < a.len() { a[i] } else { 0 };
-        let bb = if i < b.len() { b[i] } else { 0 };
-        diff |= (ab ^ bb) as usize;
-    }
-    diff == 0
-}
-
-/// Write the session bearer token to `%LOCALAPPDATA%\ai2pc\session.token`.
+/// Write the session bearer token to the per-user token file.
 pub fn write_user_token_file(token: &str) -> std::io::Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "LOCALAPPDATA not set"))?;
-    let dir = base.join("ai2pc");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("session.token");
-    fs::write(&path, format!("{token}\n"))?;
-    Ok(path)
+    ai2pc_pal::platform::write_user_token_file(token)
 }
 
 /// Print CLI banner and usage information.
 pub fn print_help() {
     println!(
         r#"
-AI2PC Daemon (`ai2pcd`) — AI-to-PC Perception & Control Kernel (formerly VACT)
+AI2PC Daemon (`ai2pcd`) — Cross-Platform AI-to-PC Perception & Control Kernel
 
 USAGE:
     ai2pcd [COMMAND] [OPTIONS]
 
 COMMANDS:
-    start           Start the continuous daemon with Named Pipe & TCP server (Default)
+    start           Start the continuous daemon with local IPC & TCP server (Default)
     once            Capture 1 frame, extract scene graph, export debug artifacts & exit
     status          Probe the running ai2pcd daemon and check IPC latency & viewport
-    bench           Run the hardware GPU compute & OCR latency benchmark suite
+    bench           Run the compute latency benchmark suite
     help            Print this help menu
 
 OPTIONS:
-    --overlay             Enable native Win32 hitbox & telemetry overlay
+    --overlay             Enable native hitbox & telemetry overlay (Windows)
     --hitboxes            Alias for --overlay
     --json-log            Enable structured JSON logging
-    --pipe <NAME>         Custom Named Pipe path (Default: \\.\pipe\AI2PC)
+    --pipe, --socket <P>  Custom Named Pipe (Windows) or Unix Socket path (Linux/macOS)
     --tcp <ADDR>          Loopback TCP listen address (Default: 127.0.0.1:4242)
     --allow-control       Allow clients with valid bearer token to negotiate ACT mode
     --token <HEX>         Explicit bearer token for ASSIST/ACT modes (auto-generated if omitted)
@@ -219,21 +204,31 @@ SAFETY CONTROLS:
     );
 }
 
-/// Probe a running `ai2pcd` daemon via Named Pipe IPC and print diagnostic status.
+fn open_probe_stream(endpoint: &str) -> std::io::Result<Box<dyn ReadWrite>> {
+    #[cfg(target_os = "windows")]
+    {
+        ai2pc_pal::windows::ipc_pipe::open_pipe_client(endpoint)
+            .map(|f| Box::new(f) as Box<dyn ReadWrite>)
+    }
+    #[cfg(unix)]
+    {
+        ai2pc_pal::unix_ipc::open_unix_client(endpoint).map(|s| Box::new(s) as Box<dyn ReadWrite>)
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// Probe a running `ai2pcd` daemon via local IPC and print diagnostic status.
 pub fn probe_status(pipe_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Probing AI2PC daemon at pipe \"{pipe_name}\"...");
+    println!("Probing AI2PC daemon at \"{pipe_name}\"...");
     let start_t = Instant::now();
 
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(0)
-        .open(pipe_name)
-    {
+    let mut file = match open_probe_stream(pipe_name) {
         Ok(f) => f,
         Err(e) => {
             println!("\nStatus: OFFLINE");
-            println!("  Could not connect to Named Pipe: {e}");
+            println!("  Could not connect to IPC endpoint: {e}");
             println!("  Run \"ai2pcd start\" in another terminal to boot the daemon.\n");
             return Ok(());
         }
@@ -269,7 +264,7 @@ pub fn probe_status(pipe_name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let ack_msg = decode_ipc_binary(&resp_buf)?;
 
     println!("\nStatus: ONLINE & HEALTHY");
-    println!("  Pipe Path:          {pipe_name}");
+    println!("  Endpoint:           {pipe_name}");
     println!("  IPC Connect Time:   {connect_us}us");
     println!("  Handshake RTT:      {roundtrip_us}us");
 

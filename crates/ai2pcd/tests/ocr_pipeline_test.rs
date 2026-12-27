@@ -1,3 +1,5 @@
+#![cfg(target_os = "windows")]
+
 //! Integration tests for V7 WinRT OCR pipeline & candidate box filtering.
 
 use ai2pc_core::BoundingBox;

@@ -1,3 +1,5 @@
+#![cfg(target_os = "windows")]
+
 //! Tests for taskbar app resolution and scene graph enrichment.
 
 use ai2pc_protocol::{NodeType, SceneGraph, SceneNode, Viewport};

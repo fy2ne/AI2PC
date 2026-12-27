@@ -1,3 +1,5 @@
+#![cfg(target_os = "windows")]
+
 use ai2pc_core::GpuBoxDesc;
 use ai2pcd::compute::D3d11Pipeline;
 

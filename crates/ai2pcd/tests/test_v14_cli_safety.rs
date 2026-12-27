@@ -1,7 +1,7 @@
 //! Unit & Integration Tests for CLI, Token Security & Safety Controls (`ai2pcd`).
 
 use ai2pcd::cli::{
-    constant_time_eq, generate_csprng_token, parse_args, Command, DEFAULT_PIPE_NAME,
+    constant_time_eq, default_ipc_endpoint, generate_csprng_token, parse_args, Command,
     DEFAULT_TCP_ADDR,
 };
 use ai2pcd::io_bus::{AgentAction, IoBus};
@@ -15,7 +15,7 @@ fn test_cli_parse_default_start() {
         Command::Start {
             overlay: false,
             json_log: false,
-            pipe_name: DEFAULT_PIPE_NAME.to_string(),
+            pipe_name: default_ipc_endpoint(),
             tcp_addr: DEFAULT_TCP_ADDR.to_string(),
             allow_control: false,
             token: None,
@@ -42,7 +42,7 @@ fn test_cli_parse_start_with_security_flags() {
         Command::Start {
             overlay: true,
             json_log: true,
-            pipe_name: DEFAULT_PIPE_NAME.to_string(),
+            pipe_name: default_ipc_endpoint(),
             tcp_addr: "127.0.0.1:4299".to_string(),
             allow_control: true,
             token: Some("deadbeef01".to_string()),

@@ -1,13 +1,15 @@
 //! Hybrid I/O Bus integration tests.
 
+#[cfg(target_os = "windows")]
 use std::sync::atomic::AtomicBool;
 
 use ai2pc_protocol::ipc::IpcMessage;
 use ai2pc_protocol::{NodeType, SceneGraph, SceneNode, Viewport};
+#[cfg(target_os = "windows")]
 use ai2pcd::io_bus::{
-    direct_key_checked, direct_type_checked, resolve_coords, smooth_mouse_move_checked,
-    to_absolute, AgentAction, DispatchOptions, IoBus, RouteMode, VK_F12,
+    direct_key_checked, direct_type_checked, smooth_mouse_move_checked, to_absolute,
 };
+use ai2pcd::io_bus::{resolve_coords, AgentAction, DispatchOptions, IoBus, RouteMode, VK_F12};
 
 fn make_graph() -> SceneGraph {
     let mut root = SceneNode::container(0, [0, 0, 1920, 1080]);
@@ -72,9 +74,12 @@ fn test_dispatch_no_scene() {
 
 #[test]
 fn test_vk_f12_synthetic_blocked() {
-    let stop = AtomicBool::new(false);
-    let err = direct_key_checked(VK_F12, &stop).expect_err("VK_F12 must be blocked");
-    assert!(err.contains("ERR_BLOCKED_KEY"));
+    #[cfg(target_os = "windows")]
+    {
+        let stop = AtomicBool::new(false);
+        let err = direct_key_checked(VK_F12, &stop).expect_err("VK_F12 must be blocked");
+        assert!(err.contains("ERR_BLOCKED_KEY"));
+    }
 
     let bus = IoBus::new();
     let res = bus.dispatch(AgentAction::Key {
@@ -103,6 +108,7 @@ fn test_vk_f12_synthetic_blocked() {
         .contains("ERR_BLOCKED_KEY"));
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn test_f12_stop_aborts_glide_and_typing_immediately() {
     let stop = AtomicBool::new(true);
@@ -245,6 +251,7 @@ fn test_route_mode_serialization() {
     );
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn test_to_absolute_viewport_normalization() {
     assert_eq!(to_absolute(0, 0, 1920, 1080), (0, 0));

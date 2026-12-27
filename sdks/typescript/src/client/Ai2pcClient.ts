@@ -4,15 +4,25 @@
 
 import EventEmitter from 'eventemitter3';
 
-import type { SceneGraph, Viewport } from '../types/scene.js';
+import type { SceneGraph, Taint, Viewport } from '../types/scene.js';
 import type { DiffFrame } from '../types/diff.js';
 import type {
   ServerMessage,
+  ClientMessage,
   SnapshotMessage,
   DiffMessage,
   HeartbeatMessage,
   ActionResultMessage,
   ActionVerifiedMessage,
+  ActionBatchMessage,
+  ActionBatchResultMessage,
+  ActionStep,
+  CropQueryMessage,
+  CropResultMessage,
+  CropFormat,
+  ChannelCmdMessage,
+  ChannelResultMessage,
+  ChannelKind,
   HandshakeMessage,
   CapabilityMode,
   CodecKind,
@@ -26,6 +36,9 @@ import {
   isHeartbeat,
   isActionResult,
   isActionVerified,
+  isActionBatchResult,
+  isCropResult,
+  isChannelResult,
 } from '../types/ipc.js';
 import type { ITransport } from '../transport/ITransport.js';
 import { StateManager } from './StateManager.js';
@@ -76,6 +89,14 @@ export class Ai2pcClient extends EventEmitter<Ai2pcClientEvents> {
   private _listenersBound = false;
 
   private readonly _pendingActions = new Map<string, PendingAction>();
+  private readonly _pendingRequests = new Map<
+    string,
+    {
+      resolve: (msg: ServerMessage) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
   private readonly _onMessageBound: (msg: ServerMessage) => void;
   private readonly _onCloseBound: (reason: string) => void;
   private readonly _onTransportErrorBound: (err: Error) => void;
@@ -136,6 +157,12 @@ export class Ai2pcClient extends EventEmitter<Ai2pcClientEvents> {
       waiter.reject(new Ai2pcConnectionError('', 'Client closed'));
     }
     this._pendingActions.clear();
+
+    for (const waiter of this._pendingRequests.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Ai2pcConnectionError('', 'Client closed'));
+    }
+    this._pendingRequests.clear();
 
     this._transport.close();
     this._state.reset();
@@ -246,6 +273,124 @@ export class Ai2pcClient extends EventEmitter<Ai2pcClientEvents> {
     );
   }
 
+  public async actionBatch(
+    steps: readonly ActionStep[],
+    options?: {
+      stop_on_error?: boolean;
+      stop_on_dhash_drift?: boolean;
+      expected_seq?: number;
+      timeoutMs?: number;
+    },
+  ): Promise<ActionBatchResultMessage> {
+    const reqId = ++this._reqCounter;
+    const msg: ActionBatchMessage = {
+      type: 'ACTION_BATCH',
+      req_id: reqId,
+      stop_on_error: options?.stop_on_error ?? true,
+      stop_on_dhash_drift: options?.stop_on_dhash_drift ?? true,
+      ...(options?.expected_seq !== undefined ? { expected_seq: options.expected_seq } : {}),
+      steps,
+    };
+    return this._request<ActionBatchResultMessage>(
+      `ACTION_BATCH_RESULT:${String(reqId)}`,
+      msg,
+      options?.timeoutMs,
+      'actionBatch',
+    );
+  }
+
+  public async crop(options?: {
+    target_id?: number;
+    rect?: readonly [number, number, number, number];
+    target_dpi?: number;
+    expected_seq?: number;
+    format?: CropFormat;
+    timeoutMs?: number;
+  }): Promise<CropResultMessage> {
+    const reqId = ++this._reqCounter;
+    const msg: CropQueryMessage = {
+      type: 'CROP_QUERY',
+      req_id: reqId,
+      ...(options?.target_id !== undefined ? { target_id: options.target_id } : {}),
+      ...(options?.rect !== undefined ? { rect: options.rect } : {}),
+      ...(options?.target_dpi !== undefined ? { target_dpi: options.target_dpi } : {}),
+      ...(options?.expected_seq !== undefined ? { expected_seq: options.expected_seq } : {}),
+      format: options?.format ?? 'BGRA8',
+    };
+    return this._request<CropResultMessage>(
+      `CROP_RESULT:${String(reqId)}`,
+      msg,
+      options?.timeoutMs,
+      'crop',
+    );
+  }
+
+  public async channel(
+    kind: ChannelKind,
+    options?: {
+      program?: string;
+      args?: readonly string[];
+      path?: string;
+      max_bytes?: number;
+      timeout_ms?: number;
+      source_node_id?: number;
+      taint?: Taint;
+      timeoutMs?: number;
+    },
+  ): Promise<ChannelResultMessage> {
+    const reqId = ++this._reqCounter;
+    const msg: ChannelCmdMessage = {
+      type: 'CHANNEL_CMD',
+      req_id: reqId,
+      kind,
+      ...(options?.program !== undefined ? { program: options.program } : {}),
+      args: options?.args ?? [],
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.max_bytes !== undefined ? { max_bytes: options.max_bytes } : {}),
+      ...(options?.timeout_ms !== undefined ? { timeout_ms: options.timeout_ms } : {}),
+      ...(options?.source_node_id !== undefined
+        ? { source_node_id: options.source_node_id }
+        : {}),
+      ...(options?.taint !== undefined ? { taint: options.taint } : {}),
+    };
+    return this._request<ChannelResultMessage>(
+      `CHANNEL_RESULT:${String(reqId)}`,
+      msg,
+      options?.timeoutMs,
+      'channel',
+    );
+  }
+
+  private async _request<T extends ServerMessage>(
+    key: string,
+    msg: ClientMessage,
+    timeoutMs?: number,
+    label = 'request',
+  ): Promise<T> {
+    const waitMs = timeoutMs ?? this._options.actionTimeoutMs;
+    const promise = new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pendingRequests.delete(key);
+        reject(new Ai2pcTimeoutError(label, waitMs));
+      }, waitMs);
+      this._pendingRequests.set(key, {
+        resolve: (resp) => {
+          clearTimeout(timer);
+          this._pendingRequests.delete(key);
+          resolve(resp as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          this._pendingRequests.delete(key);
+          reject(err);
+        },
+        timer,
+      });
+    });
+    await this._transport.send(msg);
+    return promise;
+  }
+
   public frames(): AsyncIterable<Ai2pcFrame> & AsyncIterator<Ai2pcFrame> {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;
@@ -332,6 +477,12 @@ export class Ai2pcClient extends EventEmitter<Ai2pcClientEvents> {
       this._handleActionResult(msg);
     } else if (isActionVerified(msg)) {
       this.emit('actionVerified', msg);
+    } else if (isActionBatchResult(msg)) {
+      this._pendingRequests.get(`ACTION_BATCH_RESULT:${String(msg.req_id)}`)?.resolve(msg);
+    } else if (isCropResult(msg)) {
+      this._pendingRequests.get(`CROP_RESULT:${String(msg.req_id)}`)?.resolve(msg);
+    } else if (isChannelResult(msg)) {
+      this._pendingRequests.get(`CHANNEL_RESULT:${String(msg.req_id)}`)?.resolve(msg);
     }
   }
 

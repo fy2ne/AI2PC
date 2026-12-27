@@ -1,15 +1,4 @@
-mod capture;
-pub mod channel;
-pub mod cli;
-pub mod compute;
-pub mod io_bus;
-pub mod ipc;
-pub mod memory;
-pub mod ocr;
-pub mod os_metadata;
-pub mod overlay;
-pub mod safety;
-pub mod taskbar;
+//! Cross-platform AI2PC daemon binary entrypoint (`ai2pcd`).
 
 use std::{
     env,
@@ -25,32 +14,22 @@ use ai2pc_core::{
     boxes_to_bounding_boxes, build_hierarchy, infer_visual_states, print_tree, CaretTracker,
     InferenceContext,
 };
+use ai2pc_pal::{AccessibilityBridge, InputInjector, OcrTimings, ScreenCapture, TextRecognizer};
 use ai2pc_protocol::diff::{FrameOutput, StateTracker};
 use ai2pc_protocol::ipc::IpcMessage;
 use ai2pc_protocol::scene::{attach_taint, build_scene_graph_v2, print_scene_graph};
-use capture::{DesktopCapture, DesktopFrame, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT};
-use cli::{
-    generate_csprng_token, parse_args, print_help, probe_status, write_user_token_file, Command,
-    DEFAULT_PIPE_NAME, DEFAULT_TCP_ADDR,
+use ai2pcd::cli::{
+    default_ipc_endpoint, generate_csprng_token, parse_args, print_help, probe_status,
+    write_user_token_file, Command, DEFAULT_TCP_ADDR,
 };
-use compute::D3d11Pipeline;
-use io_bus::IoBus;
-use ipc::{IpcServer, SecurityConfig};
-use memory::MemoryStore;
-use ocr::{OcrEngine, OcrTimings};
-use os_metadata::OsMetadataProvider;
-use overlay::{DebugOverlay, OverlayTelemetry};
-use safety::SafetyMonitor;
-use windows::Win32::Foundation::POINT;
-use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowTextW};
+use ai2pcd::io_bus::{self, IoBus};
+use ai2pcd::ipc::{CropJob, IpcServer, SecurityConfig};
+use ai2pcd::memory::MemoryStore;
+use ai2pcd::safety::SafetyMonitor;
 
 const HWND_TRACKER_CAPACITY: usize = 16;
 
-/// Bounded LRU per-HWND `StateTracker` cache so alt-tabbing preserves generational IDs.
+/// Bounded LRU per-window `StateTracker` cache so alt-tabbing preserves generational IDs.
 struct HwndTrackerCache {
     capacity: usize,
     entries: Vec<(isize, StateTracker)>,
@@ -78,6 +57,7 @@ impl HwndTrackerCache {
         &mut self.entries.last_mut().unwrap().1
     }
 
+    #[allow(dead_code)]
     fn reset_all(&mut self) {
         for (_, tracker) in &mut self.entries {
             tracker.reset();
@@ -87,9 +67,7 @@ impl HwndTrackerCache {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    ai2pc_pal::platform::init_process_dpi();
 
     let args: Vec<String> = env::args().collect();
     let command = parse_args(&args);
@@ -116,7 +94,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if let Command::Bench { iterations, .. } = command {
-        return compute::run_d3d11_benchmark(iterations as u32, 1920, 1080);
+        #[cfg(target_os = "windows")]
+        return ai2pc_pal::windows::compute::run_d3d11_benchmark(iterations as u32, 1920, 1080);
+        #[cfg(not(target_os = "windows"))]
+        return ai2pc_pal::platform::run_benchmark(iterations as u32, 1920, 1080);
     }
 
     let running = Arc::new(AtomicBool::new(true));
@@ -134,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 true,
                 overlay,
                 false,
-                DEFAULT_PIPE_NAME.to_string(),
+                default_ipc_endpoint(),
                 DEFAULT_TCP_ADDR.to_string(),
                 false,
                 None,
@@ -159,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 false,
                 false,
                 false,
-                DEFAULT_PIPE_NAME.to_string(),
+                default_ipc_endpoint(),
                 DEFAULT_TCP_ADDR.to_string(),
                 false,
                 None,
@@ -190,7 +171,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
-    let os_metadata = OsMetadataProvider::new();
 
     let io_bus = match &memory_store {
         Some(m) => Arc::new(IoBus::with_memory(Arc::clone(m))),
@@ -198,7 +178,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let _safety = SafetyMonitor::start(Arc::clone(&io_bus), Arc::clone(&running));
 
+    let ipc_server = IpcServer::with_security(
+        pipe_name,
+        Some(tcp_addr),
+        SecurityConfig {
+            allow_control,
+            auth_token: session_token,
+        },
+    );
+    let (crop_tx, crop_rx) = std::sync::mpsc::sync_channel::<CropJob>(16);
+    ipc_server.set_crop_sender(crop_tx);
+    if !is_once {
+        ipc_server.start(Arc::clone(&io_bus));
+    }
+
+    log::info!(
+        "perception loop up (control={})",
+        if allow_control {
+            "ENABLED"
+        } else {
+            "OBSERVE/PLAN/ASSIST"
+        }
+    );
+
+    #[cfg(target_os = "windows")]
+    run_windows_loop(
+        running,
+        is_once,
+        show_overlay,
+        is_json_log,
+        memory_store,
+        io_bus,
+        ipc_server,
+        crop_rx,
+    )?;
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = show_overlay;
+        run_pal_loop(
+            running,
+            is_once,
+            is_json_log,
+            memory_store,
+            io_bus,
+            ipc_server,
+            crop_rx,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_windows_loop(
+    running: Arc<AtomicBool>,
+    is_once: bool,
+    show_overlay: bool,
+    is_json_log: bool,
+    memory_store: Option<Arc<MemoryStore>>,
+    io_bus: Arc<IoBus>,
+    ipc_server: IpcServer,
+    crop_rx: std::sync::mpsc::Receiver<CropJob>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ai2pc_pal::windows::capture::{
+        self, DesktopCapture, DesktopFrame, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    };
+    use ai2pc_pal::windows::compute::D3d11Pipeline;
+    use ai2pc_pal::windows::ocr::OcrEngine;
+    use ai2pc_pal::windows::os_metadata::OsMetadataProvider;
+    use ai2pc_pal::windows::overlay::{DebugOverlay, OverlayTelemetry};
+
     let _overlay = show_overlay.then(|| DebugOverlay::start(Arc::clone(&running)));
+    let os_metadata = OsMetadataProvider::new();
+    let injector = ai2pc_pal::windows::PlatformInputInjector;
 
     let mut capture = DesktopCapture::new()?;
     let mut origin = capture.origin();
@@ -227,20 +281,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let ipc_server = IpcServer::with_security(
-        pipe_name,
-        Some(tcp_addr),
-        SecurityConfig {
-            allow_control,
-            auth_token: session_token,
-        },
-    );
-    let (crop_tx, crop_rx) = std::sync::mpsc::sync_channel::<ipc::CropJob>(16);
-    ipc_server.set_crop_sender(crop_tx);
-    if !is_once {
-        ipc_server.start(Arc::clone(&io_bus));
-    }
-
     let mut tracker_cache = HwndTrackerCache::new(HWND_TRACKER_CAPACITY);
     let mut carets = CaretTracker::new();
     let epoch = Instant::now();
@@ -249,27 +289,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut fg_hwnd: isize = 0;
     let mut window_title: Option<String> = None;
-    let mut apps = taskbar::get_running_apps();
+    let mut apps = os_metadata.running_apps();
     let mut apps_at = Instant::now();
 
     let mut last_sig: u64 = 0;
     let mut cached_text: Vec<ai2pc_core::TextRegion> = Vec::new();
     let mut cached_ocr = OcrTimings::default();
 
-    log::info!(
-        "perception loop up (control={})",
-        if allow_control {
-            "ENABLED"
-        } else {
-            "OBSERVE/PLAN/ASSIST"
-        }
-    );
-
     while running.load(Ordering::SeqCst) {
         match capture.capture_frame_prefer_vram() {
             Ok(frame) => {
                 let (fw, fh, cap_us) = (frame.width(), frame.height(), frame.capture_us());
-                // Lazily materialize CPU BGRA only when blank-frame warmup, OCR, color, or memory needs it.
                 let mut cpu_bgra_cache: Option<std::borrow::Cow<'_, [u8]>> = None;
 
                 if frame_count < 10 {
@@ -304,17 +334,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let boxes = boxes_to_bounding_boxes(&gpu_boxes);
                 let hierarchy = build_hierarchy(&boxes);
 
-                // Query real cursor position (monitor-relative) and primary mouse button state.
-                let cursor = {
-                    let mut pt = POINT::default();
-                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                        Some((pt.x - origin[0], pt.y - origin[1]))
-                    } else {
-                        None
-                    }
-                };
-                let mouse_down =
-                    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                let cursor = injector
+                    .cursor_pos()
+                    .map(|(x, y)| (x - origin[0], y - origin[1]));
+                let mouse_down = injector.primary_mouse_down();
 
                 let ictx = InferenceContext {
                     cursor,
@@ -326,28 +349,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let features = infer_visual_states(&gpu_boxes, &hierarchy, &mut carets, &ictx);
                 let hier_us = t_hier.elapsed().as_micros() as u64;
 
-                // OCR is the expensive stage; skip it when geometry & dhashes are identical.
-                let sig = gpu_boxes.iter().fold(0xcbf29ce484222325u64, |h, b| {
-                    (h ^ b.dhash
-                        ^ ((b.x1 as u64) << 48
-                            | (b.y1 as u64) << 32
-                            | (b.x2 as u64) << 16
-                            | b.y2 as u64))
-                        .wrapping_mul(0x100000001b3)
-                });
+                let sig = scene_signature(&gpu_boxes);
                 if sig != last_sig || frame_count == 1 {
                     if cpu_bgra_cache.is_none() {
                         cpu_bgra_cache = Some(capture.ensure_cpu_bgra(&frame)?);
                     }
                     let bgra = cpu_bgra_cache.as_deref().unwrap_or(&[]);
                     let (regs, tm) = match &ocr_engine {
-                        Some(o) => match o.recognize_full_frame(bgra, fw, fh, &boxes) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                log::debug!("full ocr failed: {e}");
-                                o.extract_all(bgra, fw, fh, &boxes, 16)
+                        Some(o) => {
+                            match TextRecognizer::recognize_full_frame(o, bgra, fw, fh, &boxes) {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    log::debug!("full ocr failed: {e}");
+                                    TextRecognizer::extract_all(o, bgra, fw, fh, &boxes, 16)
+                                }
                             }
-                        },
+                        }
                         None => (Vec::new(), OcrTimings::default()),
                     };
                     cached_text = regs;
@@ -355,15 +372,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_sig = sig;
                 }
 
-                let hwnd = unsafe { GetForegroundWindow() };
-                let hwnd_key = hwnd.0 as isize;
+                let (hwnd_key, title_now) = os_metadata.foreground_window();
                 let hwnd_switched = hwnd_key != fg_hwnd;
                 if hwnd_switched {
                     fg_hwnd = hwnd_key;
-                    window_title = fg_title(hwnd);
+                    window_title = title_now;
                 }
                 if apps_at.elapsed() > Duration::from_millis(500) {
-                    apps = taskbar::get_running_apps();
+                    apps = os_metadata.running_apps();
                     apps_at = Instant::now();
                 }
 
@@ -379,7 +395,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     frame_count,
                     window_title.clone(),
                 );
-                taskbar::enrich_scene_graph_with_apps(&mut graph, &apps);
+                os_metadata.enrich_taskbar(&mut graph, &apps);
                 os_metadata.enrich_scene_graph(&mut graph);
                 // ponytail: color/memory enrichment still reads CPU BGRA lazily once per frame;
                 // move swatch sampling onto GPU descriptors later to drop readback on static frames.
@@ -390,7 +406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ai2pc_protocol::scene::enrich_scene_graph_colors(&mut graph, bgra, fw, fh);
                 if let Some(mem) = &memory_store {
                     let app = window_title.clone().unwrap_or_else(|| "*".into());
-                    memory::enrich_scene_graph_memory(&mut graph, bgra, fw, fh, &app, mem);
+                    ai2pcd::memory::enrich_scene_graph_memory(&mut graph, bgra, fw, fh, &app, mem);
                 }
                 attach_taint(&mut graph);
                 let sg_us = t_sg.elapsed().as_micros() as u64;
@@ -399,7 +415,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 #[cfg(feature = "debug-dump")]
                 if is_once {
-                    let dumped = capture::CapturedFrame {
+                    let dumped = ai2pc_pal::CapturedFrame {
                         width: fw,
                         height: fh,
                         data: bgra.to_vec(),
@@ -426,9 +442,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let (diff_bytes, muts) = if hwnd_switched {
-                    // On foreground window switch, preserve per-HWND generational IDs in
-                    // the tracker cache while broadcasting a full snapshot so clients stay
-                    // synchronized without ack_seq gaps.
                     if let Some(cur) = state_tracker.current_scene() {
                         ipc_server.broadcast(IpcMessage::Snapshot(cur.clone()));
                     }
@@ -535,18 +548,197 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn fg_title(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
-    if hwnd.is_invalid() {
-        return None;
+#[cfg(not(target_os = "windows"))]
+fn run_pal_loop(
+    running: Arc<AtomicBool>,
+    is_once: bool,
+    is_json_log: bool,
+    memory_store: Option<Arc<MemoryStore>>,
+    io_bus: Arc<IoBus>,
+    ipc_server: IpcServer,
+    crop_rx: std::sync::mpsc::Receiver<CropJob>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ai2pc_pal::platform::{
+        PlatformAccessibility, PlatformCapture, PlatformCompute, PlatformOcr,
+    };
+    use ai2pc_pal::ComputeBackend;
+
+    let mut capture = PlatformCapture::new()?;
+    let origin = capture.origin();
+    let scale_factor = capture.scale_factor();
+    let mut compute = PlatformCompute::new(capture.width(), capture.height());
+    let mut compute_dim = (capture.width(), capture.height());
+    let ocr = PlatformOcr::new().ok();
+    let a11y = PlatformAccessibility::new();
+    let injector = ai2pc_pal::platform::new_input_injector();
+
+    let mut tracker_cache = HwndTrackerCache::new(HWND_TRACKER_CAPACITY);
+    let mut carets = CaretTracker::new();
+    let epoch = Instant::now();
+    let mut frame_count: u64 = 0;
+    let mut last_frame = Instant::now();
+    let mut fg_id: isize = 0;
+    let mut window_title: Option<String> = None;
+
+    while running.load(Ordering::SeqCst) {
+        match capture.capture_bgra() {
+            Ok(frame) => {
+                frame_count += 1;
+                let (fw, fh, cap_us) = (frame.width, frame.height, frame.capture_us);
+                let now_us = epoch.elapsed().as_micros() as u64;
+                let frame_us = last_frame.elapsed().as_micros().max(1) as u64;
+                last_frame = Instant::now();
+
+                if (fw, fh) != compute_dim {
+                    compute.resize(fw, fh)?;
+                    compute_dim = (fw, fh);
+                }
+
+                let t_comp = Instant::now();
+                let gpu_boxes = compute.execute_frame(&frame.data)?;
+                let gpu_us = t_comp.elapsed().as_micros() as u64;
+
+                let boxes = boxes_to_bounding_boxes(&gpu_boxes);
+                let hierarchy = build_hierarchy(&boxes);
+                let ictx = InferenceContext {
+                    cursor: injector.cursor_pos(),
+                    mouse_down: injector.primary_mouse_down(),
+                    timestamp_us: now_us,
+                    viewport_w: fw,
+                    viewport_h: fh,
+                };
+                let features = infer_visual_states(&gpu_boxes, &hierarchy, &mut carets, &ictx);
+
+                let (cached_text, cached_ocr) = match &ocr {
+                    Some(o) => o
+                        .recognize_full_frame(&frame.data, fw, fh, &boxes)
+                        .unwrap_or_else(|_| (Vec::new(), OcrTimings::default())),
+                    None => (Vec::new(), OcrTimings::default()),
+                };
+
+                let (win_id, title_now) = a11y.foreground_window();
+                let win_switched = win_id != fg_id;
+                if win_switched {
+                    fg_id = win_id;
+                    window_title = title_now;
+                }
+
+                let mut graph = build_scene_graph_v2(
+                    &hierarchy,
+                    &cached_text,
+                    &features,
+                    fw,
+                    fh,
+                    origin,
+                    scale_factor,
+                    frame_count,
+                    window_title.clone(),
+                );
+                a11y.enrich_scene_graph(&mut graph);
+                ai2pc_protocol::scene::enrich_scene_graph_colors(&mut graph, &frame.data, fw, fh);
+                if let Some(mem) = &memory_store {
+                    let app = window_title.clone().unwrap_or_else(|| "*".into());
+                    ai2pcd::memory::enrich_scene_graph_memory(
+                        &mut graph,
+                        &frame.data,
+                        fw,
+                        fh,
+                        &app,
+                        mem,
+                    );
+                }
+                attach_taint(&mut graph);
+
+                drain_crop_jobs(&crop_rx, &mut capture, Some(&frame.data));
+
+                if is_once {
+                    print_tree(&hierarchy);
+                    print_scene_graph(&graph);
+                    if let Ok(js) = serde_json::to_string_pretty(&graph) {
+                        println!("{js}");
+                    }
+                }
+
+                let node_count = count_nodes(&graph.root);
+                let state_tracker = tracker_cache.get_or_insert(win_id);
+                let out = state_tracker.process_frame(graph);
+
+                if let Some(cur) = state_tracker.current_scene() {
+                    io_bus.update_scene(cur.clone());
+                    ipc_server.update_latest_snapshot(cur.clone());
+                }
+
+                let muts = if win_switched {
+                    if let Some(cur) = state_tracker.current_scene() {
+                        ipc_server.broadcast(IpcMessage::Snapshot(cur.clone()));
+                    }
+                    0
+                } else {
+                    match &out {
+                        FrameOutput::Snapshot(g) => {
+                            ipc_server.broadcast(IpcMessage::Snapshot(g.clone()));
+                            0
+                        }
+                        FrameOutput::Diff(d) => {
+                            let m_count = d.mutations.len();
+                            io_bus.record_diff_deltas(m_count as u32);
+                            ipc_server.broadcast(IpcMessage::Diff(d.clone()));
+                            m_count
+                        }
+                        FrameOutput::Unchanged { seq, timestamp_us } => {
+                            ipc_server.broadcast(IpcMessage::Heartbeat {
+                                seq: *seq,
+                                timestamp_us: *timestamp_us,
+                            });
+                            0
+                        }
+                    }
+                };
+
+                let fps = 1_000_000.0 / frame_us as f32;
+                if is_json_log {
+                    println!(
+                        r#"{{"frame":{frame_count},"capture_us":{cap_us},"gpu_us":{gpu_us},"ocr_us":{},"nodes":{node_count},"mutations":{muts},"fps":{fps:.1}}}"#,
+                        cached_ocr.total_us
+                    );
+                } else if frame_count.is_multiple_of(60) || is_once {
+                    log::info!(
+                        "#{frame_count} {fps:.0}fps cap={cap_us}us cpu={gpu_us}us nodes={node_count} mut={muts}"
+                    );
+                }
+
+                if is_once {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(33));
+            }
+            Err(e) if e.is_wait_timeout() => {
+                drain_crop_jobs(&crop_rx, &mut capture, None);
+                thread::sleep(Duration::from_millis(16));
+            }
+            Err(e) => {
+                log::error!("capture: {e}");
+                return Err(e.into());
+            }
+        }
     }
-    let mut buf = [0u16; 512];
-    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+
+    log::info!("stopped after {frame_count} frames");
+    Ok(())
 }
 
-fn drain_crop_jobs(
-    rx: &std::sync::mpsc::Receiver<ipc::CropJob>,
-    capture: &mut DesktopCapture,
+#[allow(dead_code)]
+fn scene_signature(gpu_boxes: &[ai2pc_core::GpuBoxDesc]) -> u64 {
+    gpu_boxes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b.dhash
+            ^ ((b.x1 as u64) << 48 | (b.y1 as u64) << 32 | (b.x2 as u64) << 16 | (b.y2 as u64)))
+            .wrapping_mul(0x100000001b3)
+    })
+}
+
+fn drain_crop_jobs<C: ScreenCapture>(
+    rx: &std::sync::mpsc::Receiver<CropJob>,
+    capture: &mut C,
     last_cpu: Option<&[u8]>,
 ) {
     while let Ok(job) = rx.try_recv() {
@@ -571,8 +763,8 @@ fn count_nodes(n: &ai2pc_protocol::SceneNode) -> usize {
 
 #[cfg(feature = "debug-dump")]
 mod dump {
-    use crate::capture::CapturedFrame;
     use ai2pc_core::BoundingBox;
+    use ai2pc_pal::CapturedFrame;
 
     fn rgba(f: &CapturedFrame) -> Vec<u8> {
         f.data

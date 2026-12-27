@@ -1,7 +1,4 @@
-use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::FromRawHandle;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     mpsc, Arc, Mutex,
@@ -17,24 +14,10 @@ use ai2pc_protocol::wire::{
     MAX_FRAME_BYTES,
 };
 use ai2pc_protocol::{ConfidentialityLevel, SceneGraph, Taint, Viewport, PROTOCOL_VERSION};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{
-    GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HLOCAL, INVALID_HANDLE_VALUE,
-};
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-};
 
 use crate::channel::{execute_channel, ChannelCaps, ChannelRequest};
 use crate::cli::{constant_time_eq, DEFAULT_PIPE_NAME, DEFAULT_TCP_ADDR};
 use crate::io_bus::{AgentAction, DispatchOptions, IoBus, RouteMode};
-
-const PIPE_ACCESS_DUPLEX: u32 = 3;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum WireCodec {
@@ -191,65 +174,37 @@ impl IpcServer {
         let crop_pipe = Arc::clone(&self.crop_tx);
         let pipe_name_str = self.pipe_name.clone();
 
-        // 2. Windows Named Pipe server with owner-only DACL
+        // 2. Platform local IPC server (owner-only Named Pipe on Windows, 0600 UDS on Unix)
         thread::spawn(move || {
-            log::info!("IPC Server listening on {pipe_name_str}");
-            loop {
-                let pipe_name: Vec<u16> = std::ffi::OsStr::new(&pipe_name_str)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
+            let on_client = move |read_s, write_s| {
+                let client_id = next_id.fetch_add(1, Ordering::Relaxed);
+                log::info!("Client #{client_id} connected to local IPC (awaiting handshake)");
+                let (tx, rx) = mpsc::sync_channel::<OutboundMsg>(128);
+                let clients_handle = Arc::clone(&clients);
+                let client_snap = Arc::clone(&latest_snapshot);
+                let sec = Arc::clone(&security);
+                let bus = Arc::clone(&io_bus);
+                let crop_tx = Arc::clone(&crop_pipe);
 
-                let handle = create_owner_only_pipe(&pipe_name);
-                if handle == INVALID_HANDLE_VALUE {
-                    log::error!("Failed to create named pipe");
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-
-                let connected = unsafe {
-                    let res = ConnectNamedPipe(handle, None);
-                    res.is_ok() || GetLastError() == ERROR_PIPE_CONNECTED
-                };
-
-                if connected {
-                    let client_id = next_id.fetch_add(1, Ordering::Relaxed);
-                    log::info!("Client #{client_id} connected to IPC pipe (awaiting handshake)");
-                    let (tx, rx) = mpsc::sync_channel::<OutboundMsg>(128);
-
-                    let file = unsafe { File::from_raw_handle(handle.0 as _) };
-                    let read_file = match file.try_clone() {
-                        Ok(f) => f,
-                        Err(_) => continue,
-                    };
-                    let write_file = file;
-
-                    let clients_handle = Arc::clone(&clients);
-                    let client_snap = Arc::clone(&latest_snapshot);
-                    let sec = Arc::clone(&security);
-                    let bus = Arc::clone(&io_bus);
-                    let crop_tx = Arc::clone(&crop_pipe);
-
-                    thread::spawn(move || {
-                        handle_client(
-                            client_id,
-                            clients_handle,
-                            read_file,
-                            write_file,
-                            rx,
-                            tx,
-                            client_snap,
-                            sec,
-                            bus,
-                            crop_tx,
-                        );
-                    });
-                } else {
-                    unsafe {
-                        let _ = DisconnectNamedPipe(handle);
-                    }
-                }
-            }
+                thread::spawn(move || {
+                    handle_client(
+                        client_id,
+                        clients_handle,
+                        read_s,
+                        write_s,
+                        rx,
+                        tx,
+                        client_snap,
+                        sec,
+                        bus,
+                        crop_tx,
+                    );
+                });
+            };
+            #[cfg(target_os = "windows")]
+            ai2pc_pal::windows::ipc_pipe::run_pipe_accept_loop(pipe_name_str, on_client);
+            #[cfg(unix)]
+            ai2pc_pal::unix_ipc::run_unix_accept_loop(pipe_name_str, on_client);
         });
     }
 
@@ -277,47 +232,6 @@ impl IpcServer {
             }
             Err(mpsc::TrySendError::Disconnected(_)) => false,
         });
-    }
-}
-
-fn create_owner_only_pipe(pipe_name: &[u16]) -> windows::Win32::Foundation::HANDLE {
-    unsafe {
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        let sddl_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:(A;;GA;;;OW)"),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-        .is_ok();
-
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: false.into(),
-        };
-
-        let handle = CreateNamedPipeW(
-            PCWSTR(pipe_name.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX),
-            windows::Win32::System::Pipes::NAMED_PIPE_MODE(
-                PIPE_TYPE_BYTE.0
-                    | PIPE_READMODE_BYTE.0
-                    | PIPE_WAIT.0
-                    | PIPE_REJECT_REMOTE_CLIENTS.0,
-            ),
-            PIPE_UNLIMITED_INSTANCES,
-            65536,
-            65536,
-            0,
-            if sddl_ok { Some(&sa) } else { None },
-        );
-
-        if sddl_ok && !sd.0.is_null() {
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
-        }
-
-        handle
     }
 }
 
@@ -465,7 +379,8 @@ fn handle_client<R, W>(
         }
     });
 
-    crate::capture::attach_interactive_desktop();
+    #[cfg(target_os = "windows")]
+    ai2pc_pal::windows::capture::attach_interactive_desktop();
     let mut session: Option<SessionAuth> = None;
 
     loop {

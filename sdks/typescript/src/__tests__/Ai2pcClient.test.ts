@@ -261,4 +261,75 @@ describe('Ai2pcClient — snapshots, diffs, heartbeat, actions', () => {
     expect(closeSpy).toHaveBeenCalledWith('ai2pcd shutdown');
     expect(client.isHydrated).toBe(false);
   });
+
+  it('sends actionBatch(), crop(), and channel() and resolves matching responses', async () => {
+    const transport = new MockTransport();
+    const client = await connectClient(transport, { mode: 'ACT', token: 'tok' });
+
+    const batchPromise = client.actionBatch([
+      { action: 'CLICK', target_id: 2 },
+      { action: 'KEY', target_id: 0, key_code: 'Enter' },
+    ]);
+    await new Promise((r) => setTimeout(r, 0));
+    const batchReq = transport.sent[1];
+    expect(batchReq?.type).toBe('ACTION_BATCH');
+    if (batchReq?.type === 'ACTION_BATCH') {
+      expect(batchReq.steps).toHaveLength(2);
+      transport.receive({
+        type: 'ACTION_BATCH_RESULT',
+        req_id: batchReq.req_id ?? 0,
+        ok: true,
+        completed: 2,
+        results: [],
+      });
+    }
+    const batchRes = await batchPromise;
+    expect(batchRes.ok).toBe(true);
+    expect(batchRes.completed).toBe(2);
+
+    const cropPromise = client.crop({ rect: [10, 20, 110, 70], format: 'RGBA8' });
+    await new Promise((r) => setTimeout(r, 0));
+    const cropReq = transport.sent[2];
+    expect(cropReq?.type).toBe('CROP_QUERY');
+    if (cropReq?.type === 'CROP_QUERY') {
+      transport.receive({
+        type: 'CROP_RESULT',
+        req_id: cropReq.req_id ?? 0,
+        ok: true,
+        seq: 5,
+        rect: [10, 20, 110, 70],
+        width: 100,
+        height: 50,
+        format: 'RGBA8',
+        zero_copy: true,
+        pixels: [1, 2, 3, 255],
+      });
+    }
+    const cropRes = await cropPromise;
+    expect(cropRes.ok).toBe(true);
+    expect(cropRes.zero_copy).toBe(true);
+    expect(cropRes.format).toBe('RGBA8');
+
+    const chPromise = client.channel('EXEC_READ', { program: 'whoami', args: [] });
+    await new Promise((r) => setTimeout(r, 0));
+    const chReq = transport.sent[3];
+    expect(chReq?.type).toBe('CHANNEL_CMD');
+    if (chReq?.type === 'CHANNEL_CMD') {
+      transport.receive({
+        type: 'CHANNEL_RESULT',
+        req_id: chReq.req_id ?? 0,
+        kind: 'EXEC_READ',
+        ok: true,
+        exit_code: 0,
+        stdout: [111, 107],
+        stderr: [],
+        truncated: false,
+      });
+    }
+    const chRes = await chPromise;
+    expect(chRes.ok).toBe(true);
+    expect(chRes.exit_code).toBe(0);
+
+    client.close();
+  });
 });

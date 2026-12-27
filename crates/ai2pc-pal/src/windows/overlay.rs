@@ -564,7 +564,7 @@ impl DebugOverlay {
             .name("ai2pcd-debug-overlay".to_string())
             .spawn(move || unsafe {
                 // Ensure overlay thread is explicitly attached to the interactive desktop (WinSta0\default)
-                crate::capture::attach_interactive_desktop();
+                crate::windows::capture::attach_interactive_desktop();
 
                 let class_name = w!("AI2PC_DEBUG_OVERLAY");
                 let wndclass = WNDCLASSW {
